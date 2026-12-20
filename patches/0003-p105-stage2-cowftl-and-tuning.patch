@@ -1,0 +1,101 @@
+diff --git i/devices/a5/initramfs/sbin/p105-stage2 w/devices/a5/initramfs/sbin/p105-stage2
+index 6b204c9..b65d241 100755
+--- i/devices/a5/initramfs/sbin/p105-stage2
++++ w/devices/a5/initramfs/sbin/p105-stage2
+@@ -38,6 +38,36 @@ done
+ ROOTTYPE=$(awk '$2=="/"{print $3; exit}' /proc/mounts 2>/dev/null)
+ msg "P105: stage2 on $ROOTTYPE root"
+ 
++# --------------------------------------------------------- performance tuning --
++# Apple PPN SLC NAND enforces hardware ECC on every page, so UBIFS software
++# CRC32 on every 4 KiB data read (chk_data_crc) is redundant CPU overhead.
++if [ "$ROOTTYPE" = ubifs ]; then
++    mount -o remount,no_chk_data_crc / 2>/dev/null || true
++fi
++# Tune the ondemand cpufreq governor for bursty interactive + DMA I/O workloads
++# (default up_threshold=95, io_is_busy=0 keeps Cortex-A9 pinned at 500 MHz
++# during I/O-wait bursts instead of ramping to 1000 MHz).
++if [ -d /sys/devices/system/cpu/cpufreq/ondemand ]; then
++    echo 1  > /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy 2>/dev/null || true
++    echo 55 > /sys/devices/system/cpu/cpufreq/ondemand/up_threshold 2>/dev/null || true
++    echo 4  > /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor 2>/dev/null || true
++fi
++# VM tunables for 477 MiB RAM + lz4 zram0 swap + flash-backed root:
++# prefer compressing cold anonymous pages into zram over evicting hot UBIFS
++# dentries/inodes/page cache, and start dirty writeback earlier (5%).
++echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true
++echo 40  > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
++echo 0   > /proc/sys/vm/page-cluster 2>/dev/null || true
++echo 5   > /proc/sys/vm/dirty_background_ratio 2>/dev/null || true
++# Network/BBR tunables: BBR needs fq packet pacing (CONFIG_NET_SCH_FQ=y),
++# plus 1 MiB socket buffers and client+server TCP Fast Open.
++echo fq > /proc/sys/net/core/default_qdisc 2>/dev/null || true
++echo 1048576 > /proc/sys/net/core/rmem_max 2>/dev/null || true
++echo 1048576 > /proc/sys/net/core/wmem_max 2>/dev/null || true
++echo "4096 131072 1048576" > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true
++echo "4096 65536 1048576"  > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true
++echo 3 > /proc/sys/net/ipv4/tcp_fastopen 2>/dev/null || true
++
+ # Lost when /init was split: the old one-file init set this and the new stage 1
+ # did not inherit it, so the prompt went back to "(none)".  It lives here rather
+ # than in stage 1 because it is a property of the system that booted, not of
+@@ -223,6 +253,14 @@ else
+     msg "P105: dropbear not installed (run scripts/add-dropbear.sh)"
+ fi
+ 
++# ---------------------------------------------------------------- cowftl ---
++# Start cowftl-boot early (in parallel with zram + udevd) so /mnt/cowftl and
++# its hotlibs bind-mounts (libgallium, libwebkit2gtk, libgtk-3) are ready
++# before labwc launches. /etc/cascadia/cowftl.off turns it off cleanly.
++if [ -x /usr/local/sbin/cowftl-boot ]; then
++    setsid /usr/local/sbin/cowftl-boot >/tmp/cowftl-boot.log 2>&1 </dev/null &
++fi
++
+ # --------------------------------------------------------------- zram swap ---
+ # Compressed RAM swap gives a 512 MiB tablet OOM headroom with zero NAND wear.
+ # Only arm reset cleanup after our own disksize write succeeds, and recheck
+@@ -250,7 +288,7 @@ if [ -d /sys/block/zram0 ] && [ -b /dev/zram0 ] && command -v mkswap >/dev/null
+                 zram_fail="swapon"
+             fi
+             if [ -z "$zram_fail" ]; then
+-                echo 80 > /proc/sys/vm/swappiness 2>/dev/null || true
++                echo 100 > /proc/sys/vm/swappiness 2>/dev/null || true
+                 echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
+                 msg "P105: zram0 swap active (256M)"
+             else
+@@ -362,11 +400,15 @@ if command -v fbkeyboard >/dev/null 2>&1; then
+         [ -f "$f" ] && font=$f && break
+     done
+     if [ -n "$ts" ] && [ -n "$font" ]; then
+-        setsid fbkeyboard -d "$ts" -f "$font" >/tmp/fbkeyboard.log 2>&1 </dev/null &
+-        # For `desktop`, which stops it while X owns the framebuffer and
+-        # starts it again, the same way, when the session ends.
++        # For `desktop`, which starts fbkeyboard on the console if labwc exits.
+         echo "-d $ts -f $font" > /run/fbkeyboard.args
+-        msg "P105: fbkeyboard on $ts"
++        if [ -x /usr/local/bin/desktop-labwc ] && [ -x /usr/local/bin/desktop ] &&
++           [ ! -e /etc/cascadia/desktop-boot-off ]; then
++            msg "P105: fbkeyboard deferred (desktop auto-boot active)"
++        else
++            setsid fbkeyboard -d "$ts" -f "$font" >/tmp/fbkeyboard.log 2>&1 </dev/null &
++            msg "P105: fbkeyboard on $ts"
++        fi
+     else
+         msg "P105: fbkeyboard installed, but no touchscreen ($ts) or font ($font)"
+     fi
+@@ -389,15 +431,6 @@ if [ -x /usr/local/bin/task-killer ]; then
+     setsid /usr/local/bin/task-killer >/tmp/task-killer.log 2>&1 </dev/null &
+ fi
+ 
+-# ---------------------------------------------------------------- cowftl ---
+-# Optional: attach the cowftl FTL to the raw NAND split (apple_ftl.mtd_raw=N)
+-# as /dev/cowftl0.  Installed by ipad-mini1-linux's cowftl/ipad/install-ipad.sh;
+-# in the background, since an attach after a power cut replays its log.
+-# /etc/cascadia/cowftl.off turns it off without uninstalling it.
+-if [ -x /usr/local/sbin/cowftl-boot ]; then
+-    setsid /usr/local/sbin/cowftl-boot >/tmp/cowftl-boot.log 2>&1 </dev/null &
+-fi
+-
+ # ----------------------------------------------------------------- Wi-Fi ---
+ # `wifi auto on` leaves /etc/wifi/auto: join the remembered networks.  In the
+ # background -- it waits for wlan0, which brcmfmac makes a few seconds in.

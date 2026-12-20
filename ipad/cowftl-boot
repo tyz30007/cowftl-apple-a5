@@ -1,0 +1,98 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# cowftl-boot - attach cowftl to the iPad's raw NAND split at boot.
+#
+# Run in the background at every boot by the kernel image's stage2
+# (ipad/p105-stage2-cowftl-hook.patch, in the initramfs from kernel #50) as
+# /usr/local/sbin/cowftl-boot, logging to /tmp/cowftl-boot.log. Installed by
+# ipad/install-ipad.sh. It only loads the module (the volume shows up as
+# /dev/cowftl0); it mounts nothing.
+#
+# It does nothing, and says why, when:
+#   - /etc/cascadia/cowftl.off exists (e.g. for power-loss rounds, whose
+#     verify must do the first attach after a cut itself);
+#   - the kernel has no "apple-nand-raw" (booted without apple_ftl.mtd_raw=N);
+#   - the running kernel is not the one the module was installed for
+#     (uname -v differs from cowftl.kernel next to the module: rebuild);
+#   - cowftl is already loaded.
+# The module itself refuses the UBI root and the boot slot, and never
+# formats: a raw part without a cowftl volume just fails the attach.
+# Paths can be moved for tests: COWFTL_ROOT (default /), COWFTL_UNAME_V.
+R=${COWFTL_ROOT:-}
+KREL=$(uname -r)
+KVER=${COWFTL_UNAME_V:-$(uname -v)}
+DIR=$R/lib/modules/$KREL/extra
+KO=$DIR/cowftl.ko
+CONF=$R/etc/cascadia/cowftl.conf
+OPTS="mtd=apple-nand-raw"
+[ -r "$CONF" ] && . "$CONF"	# may set OPTS (module parameters)
+
+say() { echo "cowftl-boot: $*"; [ -w /dev/kmsg ] && [ -z "$R" ] && echo "cowftl-boot: $*" > /dev/kmsg; }
+
+if [ -e "$R/etc/cascadia/cowftl.off" ]; then
+    say "off ($R/etc/cascadia/cowftl.off): not loading"; exit 0
+fi
+if ! grep -q '"apple-nand-raw"$' "$R/proc/mtd" 2>/dev/null; then
+    say "no apple-nand-raw in /proc/mtd (boot without apple_ftl.mtd_raw=N): not loading"; exit 0
+fi
+if [ ! -f "$KO" ]; then
+    say "$KO missing: not loading"; exit 0
+fi
+if [ "$(cat "$DIR/cowftl.kernel" 2>/dev/null)" != "$KVER" ]; then
+    say "installed for kernel '$(cat "$DIR/cowftl.kernel" 2>/dev/null)', running '$KVER': rebuild and reinstall; not loading"
+    exit 0
+fi
+if grep -q '^cowftl ' "$R/proc/modules" 2>/dev/null; then
+    say "already loaded"; exit 0
+fi
+t0=$(cut -d' ' -f1 "$R/proc/uptime")
+# shellcheck disable=SC2086 # OPTS is a list of module parameters
+if insmod "$KO" $OPTS; then
+    t1=$(cut -d' ' -f1 "$R/proc/uptime")
+    say "attached ($OPTS) in $(echo "$t0 $t1" | awk '{printf "%.2f", $2 - $1}') s"
+    s=$R/sys/kernel/debug/cowftl/stats
+    [ -r "$s" ] && grep -E '^(volume|blocks|memdelta|replayed)' "$s" | sed 's/^/cowftl-boot: /'
+    # Mount cowftl0 (ext4 fast_commit + twin-bus compressed FTL)
+    if [ -z "$R" ] && [ -b /dev/cowftl0 ] && ! grep -q " /mnt/cowftl " /proc/mounts; then
+        mkdir -p /mnt/cowftl
+        if mount -o noatime,discard /dev/cowftl0 /mnt/cowftl 2>/dev/null; then
+            mkdir -p /mnt/cowftl/home-browser /mnt/cowftl/p105-prefetch
+            chown browser:browser /mnt/cowftl/home-browser 2>/dev/null || true
+            mount --bind /mnt/cowftl/home-browser /home/browser 2>/dev/null || true
+            mount --bind /mnt/cowftl/p105-prefetch /var/lib/p105-prefetch 2>/dev/null || true
+            say "mounted /dev/cowftl0 -> /mnt/cowftl (bind: /home/browser, /var/lib/p105-prefetch)"
+            # Fail-safe read-only bind-mounts for hot shared libraries:
+            # only overlay when byte size matches the UBIFS original so an
+            # apk upgrade on UBIFS is never shadowed by a stale copy.
+            if [ -r /mnt/cowftl/hotlibs/manifest.txt ]; then
+                hl_cnt=0
+                while read -r name dst; do
+                    [ -n "$name" ] && [ -n "$dst" ] || continue
+                    src="/mnt/cowftl/hotlibs/$name"
+                    if [ -f "$src" ] && [ -f "$dst" ] &&
+                       [ "$(stat -c %s "$src" 2>/dev/null)" = "$(stat -c %s "$dst" 2>/dev/null)" ]; then
+                        if ! grep -q " $dst " /proc/mounts 2>/dev/null; then
+                            if mount --bind "$src" "$dst" 2>/dev/null; then
+                                mount -o remount,ro,bind "$dst" 2>/dev/null || true
+                                hl_cnt=$((hl_cnt + 1))
+                            fi
+                        fi
+                    fi
+                done < /mnt/cowftl/hotlibs/manifest.txt
+                [ "$hl_cnt" -gt 0 ] && say "bind-mounted $hl_cnt hotlibs from twin-bus cowftl"
+            fi
+            # Post-boot low-priority desktop pre-warm into free RAM (after labwc settles)
+            if [ -x /usr/local/bin/p105-prefetchd ]; then
+                (
+                    sleep 5
+                    for app in /usr/bin/fuzzel /usr/bin/foot /usr/bin/pcmanfm /usr/bin/badwolf /usr/bin/waybar; do
+                        [ -x "$app" ] && nice -n 19 /usr/local/bin/p105-prefetchd --warm "$app" >/dev/null 2>&1 || true
+                    done
+                ) </dev/null >/dev/null 2>&1 &
+            fi
+        fi
+    fi
+    exit 0
+fi
+say "insmod $KO $OPTS failed (see dmesg): not loaded"
+exit 1

@@ -1,0 +1,158 @@
+diff --git i/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c w/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
+index 49f3826..59ae4c4 100644
+--- i/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
++++ w/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
+@@ -123,6 +123,8 @@ struct apple_aic1 {
+ 	void __iomem		*base;
+ 	unsigned int		nr_irq;
+ 	struct irq_domain	*domain;
++	u8			target_cpu[AIC1_MAX_IRQ];
++	bool			percpu_event_ok;
+ };
+ 
+ static struct apple_aic1 *apple_aic1;
+@@ -188,11 +190,15 @@ static u32 aic1_read_event(struct apple_aic1 *aic)
+ {
+ 	u32 e5 = aic1_read(aic, aic1_cpu_event_off());
+ 
+-	if (e5 || smp_processor_id())
++	if (e5) {
++		if (!smp_processor_id())
++			aic->percpu_event_ok = true;
+ 		return e5;
+-	/* Fallback: some firmware paths may still use the shared view.  CPU0
+-	 * only: reading it pops an event, and from CPU1 that could be one of
+-	 * CPU0's. */
++	}
++	if (smp_processor_id() || aic->percpu_event_ok)
++		return 0;
++	/* Fallback before CPU0's 0x5004 window is proven live: some firmware
++	 * paths may still use the shared 0x2004 view.  CPU0 only. */
+ 	return aic1_read(aic, AIC1_EVENT);
+ }
+ 
+@@ -505,30 +511,67 @@ static void aic1_irq_unmask(struct irq_data *d)
+ {
+ 	struct apple_aic1 *aic = irq_data_get_irq_chip_data(d);
+ 	irq_hw_number_t hw = irqd_to_hwirq(d);
++	u32 dest = (hw < AIC1_MAX_IRQ && aic->target_cpu[hw]) ?
++		   aic->target_cpu[hw] : BIT(0);
+ 
+ 	/* FIX (2026-09-14): the kernel_init() quiesce zeroes TARGET_CPU for every
+-	 * line, and nothing else restores it per line.  Unmasking without a target
+-	 * leaves the IRQ routed to no CPU at all, so re-assert CPU0 here. */
+-	aic1_write(aic, AIC1_TARGET_CPU + hw * 4, BIT(0));
++	 * line, and nothing else restores it per line.  Restore the line's
++	 * configured target CPU before unmasking. */
++	aic1_write(aic, AIC1_TARGET_CPU + hw * 4, dest);
++	wmb();
+ 	aic1_write(aic, AIC1_MASK_CLR + (hw >> 5) * 4, BIT(hw & 31));
+ }
+ 
+ static void aic1_irq_eoi(struct irq_data *d)
+ {
+-	/* EVENT read auto-masked; unmask if still wanted (lab MASK_CLR). */
+-	if (!irqd_irq_masked(d) && !irqd_irq_disabled(d))
+-		aic1_irq_unmask(d);
++	struct apple_aic1 *aic = irq_data_get_irq_chip_data(d);
++	irq_hw_number_t hw = irqd_to_hwirq(d);
++
++	/* EVENT read auto-masked; ensure the peripheral's posted MT_DEVICE
++	 * interrupt-clear write drains through L2/AXI before our MT_UNCACHED
++	 * MASK_CLR re-enables the level line (avoids spurious EVENT==0 re-entry). */
++	if (!irqd_irq_masked(d) && !irqd_irq_disabled(d)) {
++		wmb();
++		aic1_write(aic, AIC1_MASK_CLR + (hw >> 5) * 4, BIT(hw & 31));
++	}
+ }
+ 
++#ifdef CONFIG_SMP
++static int aic1_irq_set_affinity(struct irq_data *d,
++				 const struct cpumask *mask, bool force)
++{
++	struct apple_aic1 *aic = irq_data_get_irq_chip_data(d);
++	irq_hw_number_t hw = irqd_to_hwirq(d);
++	unsigned int cpu;
++
++	if (force)
++		cpu = cpumask_first(mask);
++	else
++		cpu = cpumask_first_and(mask, cpu_online_mask);
++
++	if (cpu >= AIC1_NR_CPUS)
++		return -EINVAL;
++
++	if (hw < AIC1_MAX_IRQ)
++		aic->target_cpu[hw] = (u8)BIT(cpu);
++	aic1_write(aic, AIC1_TARGET_CPU + hw * 4, BIT(cpu));
++	irq_data_update_effective_affinity(d, cpumask_of(cpu));
++	return IRQ_SET_MASK_OK;
++}
++#endif
++
+ static struct irq_chip aic1_chip = {
+-	.name		= "APPLE-AIC1",
+-	.irq_mask	= aic1_irq_mask,
+-	.irq_unmask	= aic1_irq_unmask,
++	.name			= "APPLE-AIC1",
++	.irq_mask		= aic1_irq_mask,
++	.irq_unmask		= aic1_irq_unmask,
+ 	/* Delivery auto-masks behind the core: after a lazy disable the core
+ 	 * still thinks the line unmasked, so unmask on every enable. */
+-	.irq_enable	= aic1_irq_unmask,
+-	.irq_eoi	= aic1_irq_eoi,
+-	.flags		= IRQCHIP_SKIP_SET_WAKE,
++	.irq_enable		= aic1_irq_unmask,
++	.irq_eoi		= aic1_irq_eoi,
++#ifdef CONFIG_SMP
++	.irq_set_affinity	= aic1_irq_set_affinity,
++#endif
++	.flags			= IRQCHIP_SKIP_SET_WAKE,
+ };
+ 
+ /* IRQ entries that found no event, and events handled in one entry beyond
+@@ -805,10 +848,17 @@ static int __init aic1_late_smoke(void)
+ 	pr_err("LATE-SMOKE: firing SW_SET hwirq 0\n");
+ 	aic1_write(aic, AIC1_SW_SET + 0 * 4, BIT(0));
+ 
+-	/* Give plenty of time for an IRQ exception to fire + handler to run.
+-	 * PMCCNTR clocksource means jiffies don't advance without timer IRQs,
+-	 * so mdelay uses PMCCNTR loops and stays honest. */
+-	mdelay(50);
++	/* Give plenty of time for an IRQ exception to fire + handler to run,
++	 * exiting as soon as it fires instead of busy-spinning a full 50 ms. */
++	{
++		unsigned int loops;
++
++		for (loops = 0; loops < 500; loops++) {
++			if (READ_ONCE(aic1_handler_entries) != handler_before)
++				break;
++			udelay(100);
++		}
++	}
+ 
+ 	asm volatile("mrs %0, cpsr" : "=r"(cpsr_after));
+ 	handler_after = aic1_handler_entries;
+@@ -1055,8 +1105,8 @@ int __init apple_aic1_timer_start(void)
+ 	pr_err("AIC-TIMER: timebase at %#llx; trying the AIC's own timer (recipe from iBEC 12H321)\n",
+ 	       aic1_time(aic));
+ 
+-	if (!aic1_tmr_try(aic, AIC1_ALIAS_WINDOW, "alias") &&
+-	    !aic1_tmr_try(aic, AIC1_CPU_WINDOW(0), "cpu0")) {
++	if (!aic1_tmr_try(aic, AIC1_CPU_WINDOW(0), "cpu0") &&
++	    !aic1_tmr_try(aic, AIC1_ALIAS_WINDOW, "alias")) {
+ 		aic1_tmr_win = AIC1_ALIAS_WINDOW;
+ 		pr_err("AIC-TIMER: FAIL -- no timer event in either window; the tick stays on USB SOF.\n");
+ 		return 0;
+--- /home/malc/ipad-mini1/cascadia-main/devices/a5/patches/files-sandcastle-port/drivers/i2c/busses/i2c-s5l8940x.c	2026-11-21 15:52:11.266700053 +1100
++++ /home/malc/ipad-mini1/stage4/real-slim/drivers/i2c/busses/i2c-s5l8940x.c	2026-12-20 09:00:13.374047807 +1100
+@@ -170,6 +170,9 @@
+             complete(&i2c->done);
+     }
+ 
++    /* Flush posted APB IRQ clear/mask writes before AIC1 EOI unmasks the line */
++    (void)readl(i2c->base + REG_IRQMASK);
++
+     spin_unlock_irqrestore(&i2c->lock, flags);
+ 
+     return IRQ_HANDLED;

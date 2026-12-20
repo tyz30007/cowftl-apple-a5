@@ -1,0 +1,62 @@
+#!/bin/sh
+# Start the Wayland desktop (labwc) on the glass, in the background, from
+# the glass shell or ssh.  Log: /tmp/labwc.log.
+if pidof labwc >/dev/null; then echo "labwc is already running"; exit 1; fi
+# the console's on-screen keyboard: its arguments, as stage 2 started it,
+# for when the session ends (a root's first boot into the desktop may come
+# before stage 2 wrote them)
+[ -s /run/fbkeyboard.args ] || {
+    for n in /sys/class/input/event*; do
+        [ "$(cat "$n/device/name" 2>/dev/null)" = "S5L8940X Capacitive TouchScreen" ] &&
+            echo "-d /dev/input/${n##*/} -f /usr/share/fonts/dejavu/DejaVuSans.ttf" > /run/fbkeyboard.args && break
+    done
+}
+# fbkeyboard draws straight onto the framebuffer and would paint over it
+pkill -x fbkeyboard 2>/dev/null
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export XDG_RUNTIME_DIR=/tmp/xdg-$(id -u)
+mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+# the system bus: start directly when absent instead of waiting on a failing probe
+if [ ! -S /run/dbus/system_bus_socket ] && [ ! -e /run/dbus/dbus.pid ]; then
+    mkdir -p /run/dbus && dbus-uuidgen --ensure && dbus-daemon --system
+elif ! timeout 3 dbus-send --system --type=method_call --print-reply --reply-timeout=2000 \
+        --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ListNames >/dev/null 2>&1; then
+    echo "note: the system bus is not answering; starting without it" >&2
+fi
+# seatd hands labwc the GPU and the input devices (and the console's VT)
+if ! pidof seatd >/dev/null; then
+    rm -f /run/seatd.sock
+    seatd -g seat >/tmp/seatd.log 2>&1 &
+    n=0; while [ ! -S /run/seatd.sock ] && [ $n -lt 100 ]; do sleep 0.02; n=$((n + 1)); done
+fi
+# If cowftl-boot is finishing hotlibs mount, wait up to 1s so labwc loads
+# libgallium-26.1.8.so off twin-bus cowftl and gets persistent Mesa shader cache.
+if [ -x /usr/local/sbin/cowftl-boot ] && [ ! -e /etc/cascadia/cowftl.off ] &&
+   ! grep -q " /mnt/cowftl " /proc/mounts 2>/dev/null; then
+    n=0
+    while ! grep -q " /mnt/cowftl " /proc/mounts 2>/dev/null && [ $n -lt 20 ]; do
+        sleep 0.05
+        n=$((n + 1))
+    done
+fi
+if grep -q " /mnt/cowftl " /proc/mounts 2>/dev/null; then
+    mkdir -p /mnt/cowftl/mesa-cache
+    export MESA_SHADER_CACHE_DIR=/mnt/cowftl/mesa-cache
+    export MESA_SHADER_CACHE_MAX_SIZE=16M
+fi
+export LIBSEAT_BACKEND=seatd
+export NO_AT_BRIDGE=1
+# the way out from the glass (stage 2 starts it; an image from before it
+# did not)
+if [ -x /usr/local/bin/task-killer ] && ! pidof task-killer >/dev/null; then
+    setsid /usr/local/bin/task-killer >/tmp/task-killer.log 2>&1 </dev/null &
+fi
+# When the session ends the text console is back, with fbkeyboard as stage
+# 2 started it.  setsid: the session outlives the ssh it was started from.
+setsid sh -c '
+    dbus-run-session labwc >/tmp/labwc.log 2>&1 </dev/null
+    if [ -s /run/fbkeyboard.args ] && ! pidof fbkeyboard >/dev/null; then
+        exec fbkeyboard $(cat /run/fbkeyboard.args) >/tmp/fbkeyboard.log 2>&1 </dev/null
+    fi
+' </dev/null >/dev/null 2>&1 &
+echo "labwc is starting -- a few seconds (log: /tmp/labwc.log)"

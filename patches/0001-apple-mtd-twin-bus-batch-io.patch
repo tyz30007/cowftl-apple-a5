@@ -1,0 +1,481 @@
+diff --git i/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+index d49e3fc..71e2569 100644
+--- i/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
++++ w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+@@ -44,6 +44,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
++#include <linux/mtd/apple_mtd.h>
+ #include <linux/mtd/mtd.h>
+ #include <linux/mtd/partitions.h>
+ #include <linux/mutex.h>
+@@ -102,6 +103,7 @@ module_param_named(rcache_misses, p_rcache_misses, ullong, 0644);
+ 
+ struct amtd_rcache_slot {
+ 	bool valid;
++	bool one_shot;		/* boot-primed EC page: demote to LRU after first hit */
+ 	u32 eb;
+ 	u32 page;
+ 	u64 age;
+@@ -136,6 +138,8 @@ struct amtd {
+ 	struct amtd_rcache_slot rcache[AMTD_RCACHE_MAX];
+ 	u64 rcache_age;
+ 	unsigned int rcache_last_active;
++	u32 last_read_eb;
++	u32 last_read_page;
+ };
+ 
+ static struct amtd *amtd_attached;
+@@ -278,7 +282,13 @@ static struct amtd_rcache_slot *amtd_rcache_get(struct amtd *m, u32 eb, u32 page
+ 		struct amtd_rcache_slot *s = &m->rcache[i];
+ 
+ 		if (s->valid && s->eb == eb && s->page == page) {
+-			s->age = ++m->rcache_age;
++			if (s->one_shot) {
++				/* Consumed by UBI anchor scan: allow immediate reuse */
++				s->one_shot = false;
++				s->age = 0;
++			} else {
++				s->age = ++m->rcache_age;
++			}
+ 			*hit = true;
+ 			return s;
+ 		}
+@@ -296,17 +306,59 @@ static void amtd_rcache_fill(struct amtd *m, struct amtd_rcache_slot *s, u32 eb,
+ 	s->eb = eb;
+ 	s->page = page;
+ 	s->age = ++m->rcache_age;
++	s->one_shot = false;
+ 	s->valid = true;
+ }
+ 
++static bool amtd_rcache_has(const struct amtd *m, u32 eb, u32 page)
++{
++	unsigned int active = min_t(unsigned int, READ_ONCE(p_rcache_slots), AMTD_RCACHE_MAX);
++	unsigned int i;
++
++	if (active != m->rcache_last_active)
++		return false;
++	for (i = 0; i < active; i++) {
++		const struct amtd_rcache_slot *s = &m->rcache[i];
++
++		if (s->valid && s->eb == eb && s->page == page)
++			return true;
++	}
++	return false;
++}
++
++static int amtd_classify_read_status(struct amtd *m, u32 eb, u32 page, u8 st, u8 *buf)
++{
++	switch (st) {
++	case SFTL_ST_OK:
++		return 0;
++	case SFTL_ST_REFRESH:
++		m->mtd.ecc_stats.corrected++;
++		return 1;
++	case SFTL_ST_ERASED:
++		memset(buf, 0xff, m->mtd.writesize);
++		return 0;
++	default:
++		m->mtd.ecc_stats.failed++;
++		pr_warn("apple_mtd: eb %u (bank %u block %u) page %u: status %#x\n", eb,
++			m->eb_bank[eb], m->eb_block[eb], page, st);
++		return -EBADMSG;
++	}
++}
++
+ /* Read one page through the tunable LRU cache (caller holds m->lock).
+- * Clean pages (ret == 0) are cached; bitflip (ret > 0) and error pages are not. */
++ * Clean pages (ret == 0) are cached; bitflip (ret > 0) and error pages are not.
++ * At the end of a sequential eraseblock, speculatively prefetch page 0 of the
++ * next eraseblock on the opposite NAND bus in the same concurrent dual-bus batch. */
+ static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **out_buf)
+ {
+-	struct amtd_rcache_slot *s;
+-	bool hit;
++	struct amtd_rcache_slot *s, *ps = NULL;
++	bool hit, seq;
+ 	int ret;
+ 
++	seq = (eb == m->last_read_eb && page == m->last_read_page + 1);
++	m->last_read_eb = eb;
++	m->last_read_page = page;
++
+ 	s = amtd_rcache_get(m, eb, page, &hit);
+ 	if (hit) {
+ 		p_rcache_hits++;
+@@ -314,6 +366,48 @@ static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **ou
+ 		return 0;
+ 	}
+ 	p_rcache_misses++;
++
++	/* Opposite-bus predictive prefetch on sequential EB boundary */
++	if (s && seq && page + 1 == m->pages && eb + 1 < m->neb &&
++	    !test_bit(eb + 1, m->bad) &&
++	    ((m->eb_bank[eb + 1] ^ m->eb_bank[eb]) & 1u) &&
++	    !amtd_rcache_has(m, eb + 1, 0)) {
++		bool phit = false;
++
++		/* Pin target slot temporarily so prefetch victim cannot pick s */
++		s->age = ++m->rcache_age;
++		s->valid = true;
++		ps = amtd_rcache_get(m, eb + 1, 0, &phit);
++		s->valid = false;
++		if (ps && ps != s && !phit) {
++			struct apple_ppn_read_req reqs[2] = {
++				{
++					.bank = m->eb_bank[eb], .block = m->eb_block[eb],
++					.page = page, .slc = m->slc,
++					.data = s->data, .meta = m->meta,
++				},
++				{
++					.bank = m->eb_bank[eb + 1], .block = m->eb_block[eb + 1],
++					.page = 0, .slc = m->slc,
++					.data = ps->data, .meta = m->meta + SFTL_META_PAGE,
++				},
++			};
++
++			apple_ppn_read_batch(m->ppn, reqs, 2);
++			if (reqs[1].ret == 0 && reqs[1].status == SFTL_ST_OK)
++				amtd_rcache_fill(m, ps, eb + 1, 0);
++			if (reqs[0].ret < 0)
++				return reqs[0].ret;
++			ret = amtd_classify_read_status(m, eb, page, reqs[0].status, s->data);
++			if (ret < 0)
++				return ret;
++			if (ret == 0)
++				amtd_rcache_fill(m, s, eb, page);
++			*out_buf = s->data;
++			return ret;
++		}
++	}
++
+ 	ret = amtd_read_page(m, eb, page, s ? s->data : m->buf, m->meta);
+ 	if (ret < 0)
+ 		return ret;
+@@ -335,6 +429,82 @@ static int amtd_read(struct mtd_info *mtd, loff_t from, size_t len, size_t *retl
+ 		u32 eb, page, poff, n;
+ 		const u8 *pbuf = NULL;
+ 
++		/* Multi-page batch path: use concurrent dual-bus CDMA when reading
++		 * >= 2 full/partial pages that are not already in rcache. */
++		if (len > mtd->writesize) {
++			struct apple_ppn_read_req batch[AMTD_MAX_BATCH];
++			u32 beb[AMTD_MAX_BATCH], bpg[AMTD_MAX_BATCH];
++			u32 bpoff[AMTD_MAX_BATCH], bn[AMTD_MAX_BATCH];
++			u32 bcnt = 0, i;
++			loff_t cur = from;
++			size_t rem = len;
++
++			while (rem && bcnt < AMTD_MAX_BATCH) {
++				u32 teb, tpg, tpoff, tn;
++
++				if (amtd_locate(m, cur, &teb, &tpg, &tpoff))
++					break;
++				if (amtd_rcache_has(m, teb, tpg))
++					break;
++				tn = min_t(size_t, rem, mtd->writesize - tpoff);
++				beb[bcnt] = teb;
++				bpg[bcnt] = tpg;
++				bpoff[bcnt] = tpoff;
++				bn[bcnt] = tn;
++				batch[bcnt] = (struct apple_ppn_read_req) {
++					.bank = m->eb_bank[teb],
++					.block = m->eb_block[teb],
++					.page = tpg,
++					.slc = m->slc,
++					.data = m->buf + bcnt * SFTL_PAGE_SIZE,
++					.meta = m->meta + bcnt * SFTL_META_PAGE,
++				};
++				bcnt++;
++				cur += tn;
++				rem -= tn;
++			}
++			if (bcnt >= 2) {
++				p_rcache_misses += bcnt;
++				apple_ppn_read_batch(m->ppn, batch, bcnt);
++				for (i = 0; i < bcnt; i++) {
++					int r;
++
++					if (batch[i].ret < 0) {
++						ret = batch[i].ret;
++						break;
++					}
++					r = amtd_classify_read_status(m, beb[i], bpg[i],
++								      batch[i].status,
++								      batch[i].data);
++					if (r < 0) {
++						ret = r;
++						break;
++					}
++					flips = max(flips, r);
++					if (r == 0) {
++						bool hit = false;
++						struct amtd_rcache_slot *cs =
++							amtd_rcache_get(m, beb[i], bpg[i], &hit);
++						if (cs && !hit) {
++							memcpy(cs->data, batch[i].data,
++							       mtd->writesize);
++							amtd_rcache_fill(m, cs, beb[i], bpg[i]);
++						}
++					}
++					memcpy(out, batch[i].data + bpoff[i], bn[i]);
++					out += bn[i];
++					from += bn[i];
++					len -= bn[i];
++					*retlen += bn[i];
++					m->last_read_eb = beb[i];
++					m->last_read_page = bpg[i];
++				}
++				if (ret)
++					break;
++				continue;
++			}
++		}
++
+ 		ret = amtd_locate(m, from, &eb, &page, &poff);
+ 		if (ret)
+ 			break;
+@@ -418,6 +588,198 @@ static int amtd_write(struct mtd_info *mtd, loff_t to, size_t len, size_t *retle
+ 	return ret;
+ }
+ 
++int apple_mtd_read_batch(struct mtd_info *mtd, const u32 *pages,
++			 u32 npages, u8 *buf)
++{
++	struct mtd_info *master;
++	struct amtd *m;
++	u64 part_ofs, max_pages;
++	u32 ws, pos = 0;
++	int ret = 0, flips = 0;
++
++	if (!mtd || !pages || !buf || !npages)
++		return -EINVAL;
++	master = mtd_get_master(mtd);
++	if (!master || master->_read != amtd_read)
++		return -EOPNOTSUPP;
++	m = master->priv;
++	ws = mtd->writesize;
++	part_ofs = mtd_get_master_ofs(mtd, 0);
++	max_pages = div_u64(mtd->size, ws);
++
++	mutex_lock(&m->lock);
++	while (pos < npages && !ret) {
++		struct apple_ppn_read_req batch[AMTD_MAX_BATCH];
++		u32 beb[AMTD_MAX_BATCH], bpg[AMTD_MAX_BATCH];
++		u32 bslot[AMTD_MAX_BATCH];
++		u32 chunk = min_t(u32, npages - pos, AMTD_MAX_BATCH);
++		u32 k, bcnt = 0;
++
++		for (k = 0; k < chunk; k++) {
++			u32 p = pages[pos + k];
++			u32 eb, pg, poff;
++
++			if (p >= max_pages) {
++				ret = -EINVAL;
++				break;
++			}
++			ret = amtd_locate(m, part_ofs + (u64)p * ws, &eb, &pg, &poff);
++			if (ret || poff) {
++				ret = -EINVAL;
++				break;
++			}
++			if (amtd_rcache_has(m, eb, pg)) {
++				bool hit = false;
++				struct amtd_rcache_slot *s =
++					amtd_rcache_get(m, eb, pg, &hit);
++
++				if (s && hit) {
++					p_rcache_hits++;
++					memcpy(buf + (size_t)(pos + k) * ws,
++					       s->data, ws);
++					continue;
++				}
++			}
++			beb[bcnt] = eb;
++			bpg[bcnt] = pg;
++			bslot[bcnt] = pos + k;
++			batch[bcnt] = (struct apple_ppn_read_req) {
++				.bank = m->eb_bank[eb],
++				.block = m->eb_block[eb],
++				.page = pg,
++				.slc = m->slc,
++				.data = m->buf + (size_t)bcnt * SFTL_PAGE_SIZE,
++				.meta = m->meta + (size_t)bcnt * SFTL_META_PAGE,
++			};
++			bcnt++;
++		}
++		if (ret)
++			break;
++		if (bcnt) {
++			p_rcache_misses += bcnt;
++			apple_ppn_read_batch(m->ppn, batch, bcnt);
++			for (k = 0; k < bcnt; k++) {
++				int r;
++
++				if (batch[k].ret < 0) {
++					ret = batch[k].ret;
++					break;
++				}
++				r = amtd_classify_read_status(m, beb[k], bpg[k],
++							      batch[k].status,
++							      batch[k].data);
++				if (r < 0) {
++					ret = r;
++					break;
++				}
++				flips = max(flips, r);
++				if (r == 0) {
++					bool hit = false;
++					struct amtd_rcache_slot *cs =
++						amtd_rcache_get(m, beb[k], bpg[k], &hit);
++					if (cs && !hit) {
++						memcpy(cs->data, batch[k].data, ws);
++						amtd_rcache_fill(m, cs, beb[k], bpg[k]);
++					}
++				}
++				memcpy(buf + (size_t)bslot[k] * ws,
++				       batch[k].data, ws);
++				m->last_read_eb = beb[k];
++				m->last_read_page = bpg[k];
++			}
++		}
++		pos += chunk;
++	}
++	mutex_unlock(&m->lock);
++	return ret ? ret : flips;
++}
++EXPORT_SYMBOL_GPL(apple_mtd_read_batch);
++
++int apple_mtd_prog_batch(struct mtd_info *mtd, const u32 *pages,
++			 u32 npages, const u8 *buf)
++{
++	struct mtd_info *master;
++	struct amtd *m;
++	struct sftl_prog prog[AMTD_MAX_BATCH];
++	u32 beb[AMTD_MAX_BATCH], bpg[AMTD_MAX_BATCH];
++	u64 part_ofs, max_pages;
++	u32 ws, pos = 0;
++	int ret = 0;
++
++	if (!mtd || !pages || !buf || !npages)
++		return -EINVAL;
++	master = mtd_get_master(mtd);
++	if (!master || master->_write != amtd_write)
++		return -EOPNOTSUPP;
++	m = master->priv;
++	if (!m->writable)
++		return -EROFS;
++	ws = mtd->writesize;
++	part_ofs = mtd_get_master_ofs(mtd, 0);
++	max_pages = div_u64(mtd->size, ws);
++
++	mutex_lock(&m->lock);
++	while (pos < npages && !ret) {
++		u32 chunk = min_t(u32, npages - pos, AMTD_MAX_BATCH);
++		u32 k;
++
++		for (k = 0; k < chunk; k++) {
++			u32 p = pages[pos + k];
++			u32 eb, pg, poff;
++
++			if (p >= max_pages) {
++				ret = -EINVAL;
++				break;
++			}
++			ret = amtd_locate(m, part_ofs + (u64)p * ws, &eb, &pg, &poff);
++			if (ret || poff) {
++				ret = -EINVAL;
++				break;
++			}
++			if (test_bit(eb, m->bad)) {
++				ret = -EIO;
++				break;
++			}
++			amtd_rcache_invalidate_eb(m, eb);
++			memcpy(m->buf + (size_t)k * ws,
++			       buf + (size_t)(pos + k) * ws, ws);
++			amtd_fill_meta(m->meta + (size_t)k * SFTL_META_PAGE, eb, pg);
++			beb[k] = eb;
++			bpg[k] = pg;
++			prog[k] = (struct sftl_prog) {
++				.bank = m->eb_bank[eb],
++				.slc = m->slc,
++				.block = m->eb_block[eb],
++				.page = pg,
++				.data = m->buf + (size_t)k * ws,
++				.meta = m->meta + (size_t)k * SFTL_META_PAGE,
++			};
++		}
++		if (ret)
++			break;
++		ret = apple_ppn_program(m->ppn, prog, chunk);
++		if (ret) {
++			pr_err("apple_mtd: prog_batch %u pages failed: %d\n", chunk, ret);
++			ret = -EIO;
++			break;
++		}
++		for (k = 0; p_verify && k < chunk; k++) {
++			int r = amtd_read_page(m, beb[k], bpg[k], m->vbuf, m->vmeta);
++
++			if (r < 0 || memcmp(m->vbuf, m->buf + (size_t)k * ws, ws)) {
++				pr_err("apple_mtd: eb %u page %u batch read-back failed (%d)\n",
++				       beb[k], bpg[k], r);
++				ret = -EIO;
++				break;
++			}
++		}
++		pos += chunk;
++	}
++	mutex_unlock(&m->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(apple_mtd_prog_batch);
++
+ static int amtd_erase(struct mtd_info *mtd, struct erase_info *instr)
+ {
+ 	struct amtd *m = mtd->priv;
+@@ -668,6 +1030,18 @@ static int amtd_build_map(struct amtd *m)
+ 				break;
+ 			case AMTD_P0_UBI:
+ 				ubi++;
++				/* Prime rcache for UBI scan_fast() PEBs 0..63 (zero extra RAM). */
++				if (idx < AMTD_RCACHE_MAX && idx < m->rcache_last_active &&
++				    batch[i].ret == 0 && batch[i].status == SFTL_ST_OK) {
++					struct amtd_rcache_slot *s = &m->rcache[idx];
++
++					memcpy(s->data, batch[i].data, SFTL_PAGE_SIZE);
++					s->eb = idx;
++					s->page = 0;
++					s->age = ++m->rcache_age;
++					s->one_shot = true;
++					s->valid = true;
++				}
+ 				break;
+ 			case AMTD_P0_BLANK:
+ 				break;
+--- /dev/null	2026-12-19 08:04:43.995276263 +1100
++++ /home/malc/ipad-mini1/cascadia-main/devices/a5/patches/files/include/linux/mtd/apple_mtd.h	2026-12-20 07:37:34.459632117 +1100
+@@ -0,0 +1,21 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_MTD_APPLE_MTD_H
++#define _LINUX_MTD_APPLE_MTD_H
++
++#include <linux/mtd/mtd.h>
++#include <linux/types.h>
++
++/*
++ * Scatter-gather page batch helpers for Apple PPN MTD partitions.
++ * Pages may span different eraseblocks on opposite H2FMI buses so
++ * apple_ppn_read_batch() / apple_ppn_program() overlap Bus 0 and Bus 1
++ * concurrently. Returns 0 on clean success, 1 on ECC-corrected read
++ * (refresh due), -EOPNOTSUPP if @mtd is not backed by apple_mtd, or
++ * negative errno on error.
++ */
++int apple_mtd_read_batch(struct mtd_info *mtd, const u32 *pages,
++			 u32 npages, u8 *buf);
++int apple_mtd_prog_batch(struct mtd_info *mtd, const u32 *pages,
++			 u32 npages, const u8 *buf);
++
++#endif /* _LINUX_MTD_APPLE_MTD_H */

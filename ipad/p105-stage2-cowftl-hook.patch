@@ -1,0 +1,35 @@
+From b2c60a26b8bdc919ace9922849693c1fa4f48c48 Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:57:48 +1100
+Subject: [PATCH] a5 p105-stage2: optional cowftl-boot hook
+
+Starts /usr/local/sbin/cowftl-boot in the background when it is installed
+(ipad-mini1-linux cowftl/ipad/install-ipad.sh); /etc/cascadia/cowftl.off
+turns it off. Nothing changes when it is absent.
+---
+ devices/a5/initramfs/sbin/p105-stage2 | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/devices/a5/initramfs/sbin/p105-stage2 b/devices/a5/initramfs/sbin/p105-stage2
+index 688e971..cae524e 100755
+--- a/devices/a5/initramfs/sbin/p105-stage2
++++ b/devices/a5/initramfs/sbin/p105-stage2
+@@ -382,6 +382,15 @@ if [ -x /usr/local/bin/task-killer ]; then
+     setsid /usr/local/bin/task-killer >/tmp/task-killer.log 2>&1 </dev/null &
+ fi
+ 
++# ---------------------------------------------------------------- cowftl ---
++# Optional: attach the cowftl FTL to the raw NAND split (apple_ftl.mtd_raw=N)
++# as /dev/cowftl0.  Installed by ipad-mini1-linux's cowftl/ipad/install-ipad.sh;
++# in the background, since an attach after a power cut replays its log.
++# /etc/cascadia/cowftl.off turns it off without uninstalling it.
++if [ -x /usr/local/sbin/cowftl-boot ]; then
++    setsid /usr/local/sbin/cowftl-boot >/tmp/cowftl-boot.log 2>&1 </dev/null &
++fi
++
+ # ----------------------------------------------------------------- Wi-Fi ---
+ # `wifi auto on` leaves /etc/wifi/auto: join the remembered networks.  In the
+ # background -- it waits for wlan0, which brcmfmac makes a few seconds in.
+-- 
+2.56.1
+
