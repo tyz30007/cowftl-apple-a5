@@ -20,8 +20,9 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
    - On-device live check: `cat /sys/kernel/debug/cowftl/check` must report `tree ok (0), <N> keys; counts ok (0)`.
 4. **Hot-library bind mounts must stay fail-safe:**
    - `ipad/cowftl-boot` verifies exact byte-size match between `/mnt/cowftl/hotlibs/<lib>` and `/usr/lib/<lib>` before bind-mounting read-only (`mount -o bind,ro`), so an `apk upgrade` on `/` never loads a mismatched `.so`.
-5. **Never rely on unguarded edits in `ftl_blk.c`:**
+5. **Never rely on unguarded edits in `ftl_blk.c`, and never reuse pre-commit PPAs across `ftl_commit()`:**
    - `mutex_lock(&dev->ftl->lock);` appears multiple times in `ftl_blk.c`. Always include unique surrounding context when patching so locks are never accidentally double-locked or dropped.
+   - `ftl_commit()` calls `ftl_evacuate_log_data()`, moving inline log-resident sectors to new data-block PPAs. Any caller (such as `ftl_trim()`) that caches `cur = ftl->l2p[lba]` or `e->ppa` MUST re-lookup `cur` after `ftl_commit()` before calling `ftl_map_update_known()`.
 
 ## 3. Architecture Map
 
@@ -50,7 +51,7 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
 
 ## 5. Verification Checklist Before Committing
 
-1. `make test` passes cleanly on the host (note: `ec_crash_long` and `crash_long_small` currently hit a known mid-batch replay `WARN_ON(!bi->valid)` at `ftl_meta.c:686` on synthetic crash injection; all core functional, wear-leveling, GC, extent, bad-block, and on-device cold-boot checks pass).
+1. `make test` passes 100% cleanly on the host under ASan + UBSan + LSan (0 failures, 0 warnings, 0 leaks).
 2. Kernel module compiles with zero new warnings for `ARCH=arm`.
 3. Every modified shell script passes `/bin/sh -n`.
 4. After live deploy + cold reboot on P105AP:

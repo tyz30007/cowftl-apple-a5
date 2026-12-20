@@ -2212,6 +2212,12 @@ int ftl_trim(struct ftl *ftl, u32 lba, u32 n)
 				ret = ftl_commit(ftl);
 				if (ret)
 					return ret;
+				/* Commit evacuates inline log-resident sectors to new PPAs. */
+				cur = ftl->l2p[lba];
+				if (cur == FTL_PPA_NONE) {
+					lba++;
+					continue;
+				}
 			}
 			ret = ftl_map_update_known(ftl, lba, cur, FTL_PPA_NONE,
 						   FTL_D_TRIM, true);
@@ -2236,6 +2242,13 @@ int ftl_trim(struct ftl *ftl, u32 lba, u32 n)
 					ret = ftl_commit(ftl);
 					if (ret)
 						return ret;
+					ret = ftl_map_lookup(ftl, lba, &cur);
+					if (ret)
+						return ret;
+					if (cur == FTL_PPA_NONE) {
+						lba++;
+						continue;
+					}
 				}
 				ret = ftl_map_update_known(ftl, lba, cur, FTL_PPA_NONE,
 							   FTL_D_TRIM, true);
