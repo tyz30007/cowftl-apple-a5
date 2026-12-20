@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/CowFTL.png" alt="CowFTL Project Mascot" width="280">
+</p>
+
 # cowftl — Copy-on-Write Flash Translation Layer & Apple A5 Performance Stack
 
 `cowftl` is an out-of-tree Linux kernel block device (`cowftl.ko`) and companion runtime optimization suite built for **Apple A5 (S5L8942X / P105AP — iPad mini 1)** dual-bus H2FMI PPN SLC NAND flash, designed to coexist safely alongside UBIFS on Cascadia Linux.
