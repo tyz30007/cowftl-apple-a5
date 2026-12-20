@@ -6,6 +6,10 @@
 
 `cowftl` is an out-of-tree Linux kernel block device (`cowftl.ko`) and companion runtime optimization suite built for **Apple A5 (S5L8942X / P105AP — iPad mini 1)** dual-bus H2FMI PPN SLC NAND flash, designed to coexist safely alongside UBIFS on Cascadia Linux.
 
+<p align="center">
+  <img src="assets/cowftl-benchmarks.svg" alt="CowFTL Apple A5 Performance Overview" width="100%">
+</p>
+
 ## Key Capabilities
 
 - **Copy-on-Write B-Tree FTL (`ftl_btree.c`, `ftl_meta.c`, `ftl_delta.c`):** Crash-safe, power-loss-tested CoW B-tree with write-ahead memdelta buffering, superblock sequence checkpointing, and live integrity verification (`/sys/kernel/debug/cowftl/check`).
