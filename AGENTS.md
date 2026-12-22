@@ -4,58 +4,88 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
 
 ## 1. Target Hardware & Invariants
 
-- **SoC:** Apple S5L8942X (A5, dual-core ARMv7 Cortex-A9 @ `500/1000 MHz`, `CONFIG_HIGHMEM` / 32-bit `phys_addr_t`).
-- **RAM:** `477 MiB` usable + `256 MiB` zram swap (`swappiness=100`, `page-cluster=0`). Keep kernel allocations lean and never hold large contiguous buffers without freeing on error paths.
-- **Storage:** Dual-bus H2FMI PPN SLC NAND (`apple-nand-raw` MTD partition for `cowftl0`; separate MTD partition for UBIFS `/`).
-- **Boot Flow:** Pico checkm8/iBoot boots `/boot/zImage` synced into reserved SLC `/dev/mtd2` via `/usr/local/bin/update-boot-slot`.
+- **SoC:** Apple S5L8942X (A5): dual-core ARMv7 Cortex-A9 at `500/1000 MHz`, `CONFIG_HIGHMEM`, 32-bit `phys_addr_t`.
+- **RAM:** `477 MiB` usable, plus `256 MiB` zram swap (`swappiness=100`, `page-cluster=0`). Keep kernel allocations lean, and free large buffers on every error path.
+- **Storage:** dual-bus H2FMI PPN SLC NAND. MTD **numbers** depend on the kernel command line, so always identify partitions by **name** in `/proc/mtd`:
+
+  | Name | What it is | Number with `apple_ftl.mtd_raw=128` |
+  |---|---|---|
+  | `apple-nand` | UBI / UBIFS root `/` | mtd0 |
+  | `apple-nand-raw` | raw area for `cowftl0` | mtd1 |
+  | `apple-nand-reserved` | SLC boot slot. It is attached only while `update-boot-slot` runs (`apple_ftl.mtd_reserved=1`). | mtd2, or mtd1 without the split |
+
+- **Boot flow:** the kernel boots from the reserved boot slot. If that fails, a backup loader kexecs whatever `/boot` holds. `/boot` is therefore the fallback kernel, and it must stay on a known-good kernel while a new one is being tried.
 
 ## 2. Non-Negotiable Safety Rules
 
-1. **NEVER erase, write, or attach `cowftl` to UBIFS or bootloader MTD partitions (`/dev/mtd0`, `/dev/mtd1`, `/dev/mtd2`).** `cowftl` ONLY targets the dedicated `apple-nand-raw` MTD partition.
-2. **NEVER deploy a new `zImage` without ALSO:**
-   - Running `/usr/local/bin/update-boot-slot` on the device (or the next cold boot silently runs the old kernel!).
-   - Rebuilding `cowftl.ko` against the exact new kernel build tree AND writing `uname -v` into `/lib/modules/<krel>/extra/cowftl.kernel`.
-3. **ALWAYS run integrity verification after any FTL/I/O change:**
-   - Host unit tests: `make test`
-   - On-device live check: `cat /sys/kernel/debug/cowftl/check` must report `tree ok (0), <N> keys; counts ok (0)`.
-4. **Hot-library bind mounts must stay fail-safe:**
-   - `ipad/cowftl-boot` verifies exact byte-size match between `/mnt/cowftl/hotlibs/<lib>` and `/usr/lib/<lib>` before bind-mounting read-only (`mount -o bind,ro`), so an `apk upgrade` on `/` never loads a mismatched `.so`.
-5. **Never rely on unguarded edits in `ftl_blk.c`, and never reuse pre-commit PPAs across `ftl_commit()`:**
-   - `mutex_lock(&dev->ftl->lock);` appears multiple times in `ftl_blk.c`. Always include unique surrounding context when patching so locks are never accidentally double-locked or dropped.
-   - `ftl_commit()` calls `ftl_evacuate_log_data()`, moving inline log-resident sectors to new data-block PPAs. Any caller (such as `ftl_trim()`) that caches `cur = ftl->l2p[lba]` or `e->ppa` MUST re-lookup `cur` after `ftl_commit()` before calling `ftl_map_update_known()`.
+1. **`cowftl` attaches ONLY to the MTD partition named `apple-nand-raw`.**
+   - Never erase, write or attach anything to `apple-nand` (UBI root) or `apple-nand-reserved` (boot slot). Look partitions up by name, never by `/dev/mtdN`.
+   - `cowftl` refuses those two partitions by name (`ftl_blk.c`), and it never formats over a block whose page 0 starts with `UBI#`. Keep both checks.
+2. **Kernel updates go slot-first. Never replace the kernel in the slot and in `/boot` together.**
+   1. Keep a rollback copy of the current slot. Run `/usr/local/bin/update-boot-slot`, which reads `/boot`, with the **new** kernel set bind-mounted on `/boot`. Start it detached (`setsid`) so that a dropped ssh session can't stop it between the erase and the write.
+   2. Afterwards, check that `/boot/zImage` still hashes as the **old** kernel.
+   3. Cold-boot the new kernel from the slot. Only after it has booted and passed its checks, copy it into `/boot`.
+   4. Rebuild `cowftl.ko` against the exact new kernel build tree, and install it with `ipad/install-ipad.sh`. The script stamps `/lib/modules/<krel>/extra/cowftl.kernel` with that tree's `uname -v` (`UTS_VERSION`), and it can stage the module before the new kernel boots. `cowftl-boot` refuses to load a module stamped for a different kernel. The volume then simply stays unattached, which is safe.
+   5. Every build must get a new `#N`. Never reset the kernel tree's `.version` counter: `install-ipad.sh` checks `#N` against it, and boot-set records identify kernels by it.
+3. **Run integrity checks after any FTL or I/O change:**
+   - Host unit tests: `make test`. It takes about 10 minutes under ASan + UBSan.
+   - On the device: `cat /sys/kernel/debug/cowftl/check` must report `tree ok (0), <N> keys; counts ok (0)`.
+4. **On-flash format and recovery changes need crash evidence:**
+   - Any change to the format or to replay/commit/GC needs a host crash sweep that cuts power at **every** NAND operation of its workload (see `crash_sweep_small`), plus mutants in `tests/mutate.py` that the tests catch.
+   - Run real power-cut rounds (`tests/ipad-powerloss.sh`, `pl_drive.py`) before the volume holds anything that can't be replaced.
+   - Status: format v4–v6 have had neither a full sweep nor real power cuts.
+5. **Don't reintroduce hot-library bind mounts.** Bind-mounting copies of `/usr/lib` libraries from cowftl was tried and retired, for two reasons:
+   - `rename()` onto a bind-mounted file fails with `EBUSY`, and copying onto a read-only bind fails with `EROFS`, so `apk upgrade` of those packages breaks;
+   - cold launches were no faster (see README).
+
+   The cowftl volume holds write-heavy data that can be replaced: `/home/browser`, the Mesa shader cache and `/var/lib/p105-prefetch`.
+6. **Never reuse pre-commit PPAs across `ftl_commit()`, and patch `ftl_blk.c` with unique context:**
+   - `ftl_commit()` calls `ftl_evacuate_log_data()`, which moves inline log-resident sectors to new data-block PPAs. Any caller (such as `ftl_trim()`) that caches `cur = ftl->l2p[lba]` or `e->ppa` MUST look `cur` up again after `ftl_commit()`, before calling `ftl_map_update_known()`.
+   - `mutex_lock(&dev->ftl->lock);` appears several times in `ftl_blk.c`. Include unique surrounding context in every edit so that a lock is never doubled or dropped.
+7. **Performance claims need a same-session baseline:**
+   - Compare against the other file system, or the previous build, measured in the same session with the same tool and file.
+   - State whether reads were cold (`fsbench cold`: page cache, slab and apple_mtd read caches dropped) or warm, and give the number of runs.
+   - Never compare one day's "before" with another day's "after", and never call a launch after a page-cache pre-warm a cold launch.
+   - Every number in README must point to its log.
 
 ## 3. Architecture Map
 
 | File | Responsibility |
 |---|---|
-| `ftl_core.h` | On-disk & in-memory structs (`FTL_CST_USER`, extents, superblock, B-tree node layouts) |
-| `ftl_btree.c` | Copy-on-write B-tree search, split, merge, and `check` verifier |
-| `ftl_delta.c` | Write-ahead memdelta buffer and checkpoint flush |
-| `ftl_meta.c` | Block allocation, wear-leveling, GC, superblock commit, attach/replay |
-| `ftl_io.c` | Twin-bus 4-page batch NAND I/O (`apple_mtd_read_batch` / `apple_mtd_prog_batch`), scatter-gather reads, parallel LZ4 decode |
-| `ftl_blk.c` | Linux `blk-mq` block device (`/dev/cowftl0`), bio coalescing, debugfs hooks |
-| `ftl_sim.c` / `ftl_simmtd.c` | Host userspace NAND simulator for deterministic unit & power-loss testing |
-| `patches/0001-*.patch` | `apple_mtd.c` + `apple_mtd.h` twin-bus batch I/O exports |
-| `patches/0002-*.patch` | `irq-apple-aic1.c` (`wmb()` EOI, `.irq_set_affinity`) + `i2c-s5l8940x.c` APB flush |
-| `patches/0003-*.patch` | `p105-stage2` early `cowftl-boot`, governor, UBIFS `no_chk_data_crc`, deferred `fbkeyboard` |
+| `ftl_core.h` | On-flash formats (page header, log, node, superblock, compressed pages, codecs) and in-memory structs |
+| `ftl_btree.c` | Copy-on-write B-tree: search, split, merge, and the `check` verifier |
+| `ftl_delta.c` | Delta log (memdelta) and its replay |
+| `ftl_meta.c` | Block allocation, wear levelling, GC, superblock commit, attach/replay, checksums |
+| `ftl_io.c` | Sector I/O: write streams, LZ4 packing and codec cascade, 4-page batch NAND I/O, parallel LZ4 decode |
+| `ftl_blk.c` | **bio-based** block device `/dev/cowftl0` (`.submit_bio`, not blk-mq: a `REQ_PREFLUSH \| REQ_FUA` write arrives whole and costs one FTL flush). One ordered worker does all FTL work under `ftl->lock`; it also does bio coalescing, module parameters and debugfs. |
+| `ftl_sim.c` / `ftl_simmtd.c` | NAND simulator: userspace for host tests, and an MTD module for KVM power-loss runs |
+| `patches/0001-*.patch` | `apple_mtd.c` + `apple_mtd.h`: `apple_mtd_read_batch()` / `apple_mtd_prog_batch()` exports |
+| `patches/0002-*.patch` | `irq-apple-aic1.c` (`wmb()` in EOI, `.irq_set_affinity`) + `i2c-s5l8940x.c` APB write flush |
+| `patches/0003-*.patch` | `p105-stage2`: early `cowftl-boot`, governor and sysctl tuning, deferred `fbkeyboard`. Its UBIFS `no_chk_data_crc` remount must be dropped (see README). |
 
 ## 4. Coding & Kernel Conventions
 
-- **ARMv7 32-bit / HIGHMEM:** Use `kmap_local_page()` / `kunmap_local()` for bio pages (never assume lowmem linear mapping). Use `div_u64()` / `do_div()` for 64-bit division so `__aeabi_uldivmod` link errors never occur.
-- **Concurrency & Locking:** Never sleep while holding spinlocks; perform NAND I/O and LZ4 work outside IRQ-disabled sections. Keep twin-bus batch calls bounded to `<= 4` pages per H2FMI transfer batch.
-- **POSIX Shell (`ipad/*`, `tools/*.sh`):** Target device runs **BusyBox `ash`**, NOT GNU `bash`.
-  - Always validate shell scripts with `/bin/sh -n <script>`.
-  - Avoid bashisms (`[[`, arrays, `local` quirks, `scp` without `-O` against Dropbear).
-  - Use `scp -O` (legacy protocol) when copying files to Dropbear SSH on the device.
-- **OOM Protection on `477 MiB` RAM:** Launch user-facing apps at `oom_score_adj >= 200` so the kernel OOM killer never reaps the compositor or storage/session daemons first.
+- **ARMv7 32-bit / HIGHMEM:**
+  - Use `kmap_local_page()` / `kunmap_local()` for bio pages; never assume the lowmem linear mapping.
+  - Use `div_u64()` / `do_div()` for 64-bit division, so that `__aeabi_uldivmod` link errors never occur.
+  - Read and write on-flash fields only through `get/put_unaligned_le*`.
+- **Concurrency & Locking:**
+  - Never sleep while holding a spinlock, and do NAND I/O and LZ4 work outside IRQ-disabled sections.
+  - Keep batch calls to at most 4 pages per H2FMI transfer.
+  - Two paths read FTL state without `ftl->lock`: the `mvcc` RAM reads taken when `mutex_trylock` fails during a commit, and the `morsel` jobs on the second core. Their safety rests on invariants written only in comments. A change near them needs a KVM run with lockdep and KCSAN.
+- **POSIX Shell (`ipad/*`, `tools/*.sh`):** the device runs **BusyBox `ash`**, NOT GNU `bash`.
+  - Validate shell scripts with `/bin/sh -n <script>`.
+  - Avoid bashisms (`[[`, arrays, `local` quirks).
+  - Use `scp -O` (the legacy protocol) when copying files to Dropbear SSH on the device.
+- **OOM Protection on `477 MiB` RAM:** launch user-facing apps at `oom_score_adj >= 200`, so that the OOM killer never reaps the compositor or the storage and session daemons first.
 
 ## 5. Verification Checklist Before Committing
 
-1. `make test` passes 100% cleanly on the host under ASan + UBSan + LSan (0 failures, 0 warnings, 0 leaks).
-2. Kernel module compiles with zero new warnings for `ARCH=arm`.
+1. `make test` passes cleanly on the host under ASan + UBSan + LSan: 0 failures, 0 warnings, 0 leaks.
+2. The kernel module compiles with zero new warnings for `ARCH=arm`.
 3. Every modified shell script passes `/bin/sh -n`.
-4. After live deploy + cold reboot on P105AP:
-   - `cat /sys/kernel/debug/cowftl/check` → `tree ok (0), ...; counts ok (0)`
-   - `grep cowftl /proc/mounts` confirms `/mnt/cowftl`, `/home/browser`, `/var/lib/p105-prefetch`, and hotlibs
-   - `free -m` confirms zero runaway slab/RSS leaks
-   - `/tmp/cowftl-boot.log` shows clean attach and `0` scrub/bad blocks
+4. After a live deploy and a cold reboot on P105AP:
+   - `cat /sys/kernel/debug/cowftl/check` shows `tree ok (0), ...; counts ok (0)`.
+   - `grep cowftl /proc/mounts` shows `/mnt/cowftl`, `/home/browser` and `/var/lib/p105-prefetch`, and nothing under `/usr`.
+   - `free -m` shows no runaway slab or RSS growth.
+   - `/tmp/cowftl-boot.log` shows a clean attach, with `0` scrub and `0` bad blocks.
