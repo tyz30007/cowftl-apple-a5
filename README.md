@@ -81,7 +81,8 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 - **AIC1 spurious `Err` interrupts at idle, per 5 s** (19–20 Dec, short idle samples): +41 to +52 before patch 0002, +1 after.
 - **Boot attach of the 171 MiB volume:**
   - 0.74 s on 20 Dec (30,968 keys);
-  - 0.88 s on 21 Dec (9,707 log entries replayed).
+  - 0.88 s on 21 Dec (9,707 log entries replayed);
+  - 0.53 s on 22 Dec after a clean detach at power-off (0 replayed; see `cowftl-guard` below).
 
 > **Correction (22 Dec 2026).** Earlier versions of this README and of `assets/cowftl-benchmarks.svg` showed a 2.02× read gain, a 2.05× write gain and 3–4× "cold launch" gains. They were wrong for two reasons:
 > - The read and write "before" figures came from an 18 Dec benchmark, and the "after" figures from a different run on 19 Dec.
@@ -107,6 +108,7 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 - **Patches.**
   - The three patches were cut from an uncommitted Cascadia worktree. As of 22 Dec 2026 they don't apply cleanly to upstream Cascadia and need regenerating.
   - Patch 0003 also remounts the UBIFS root with `no_chk_data_crc`. Drop that hunk: the NAND's ECC doesn't cover bus-capture errors, so the UBIFS data CRC is the check that catches them.
+- **Power-off.** PID 1 on the iPad (`/sbin/p105-stage2`) remounts only `/` read-only before it powers off. `ipad/cowftl-guard`, which `cowftl-boot` starts, unmounts the cowftl mounts and runs `rmmod cowftl` inside PID 1's 2-second window, and logs to `/var/log/cowftl-guard.log`. Without it, every power-off left ext4 needing journal recovery and cowftl replaying its log. Verified on 22 Dec: done in 250 ms, and at the next boot there was no ext4 recovery and 0 log entries replayed. Its on-device test is `tests/guard_test.sh`.
 - **Hot-library bind mounts (deprecated).** If `/mnt/cowftl/hotlibs/manifest.txt` exists, `ipad/cowftl-boot` bind-mounts copies of the four largest desktop libraries from cowftl over `/usr/lib`. Don't create that manifest, for two reasons:
   - `rename()` onto a bind-mounted file fails with `EBUSY`, so `apk` can't upgrade those packages while the copies are mounted;
   - the measurements above show no cold-launch gain from the copies.
@@ -126,9 +128,10 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 │   └── 0003-p105-stage2-cowftl-and-tuning.patch
 ├── ipad/
 │   ├── cowftl-boot           # Attaches cowftl, mounts /dev/cowftl0, binds /home/browser and prefetch state
+│   ├── cowftl-guard          # Unmounts + detaches cowftl at power-off (started by cowftl-boot)
 │   ├── desktop-labwc         # Wayland launcher + persistent Mesa shader cache
 │   ├── sysctl.conf           # VM/zram + fq/BBR TCP tuning
-│   └── install-ipad.sh       # Deployment helper
+│   └── install-ipad.sh       # Installs the module, cowftl-boot and cowftl-guard
 ├── tools/                    # p105-prefetchd, p105-oomguard, badwolf-wrapper, p105-clock
 ├── tests/                    # Host unit/crash tests, power-loss harness, on-device benchmarks
 ├── user/                     # Userspace kernel-compat shim (kcompat.c / kcompat.h)

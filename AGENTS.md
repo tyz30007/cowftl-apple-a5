@@ -15,6 +15,9 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
   | `apple-nand-reserved` | SLC boot slot. It is attached only while `update-boot-slot` runs (`apple_ftl.mtd_reserved=1`). | mtd2, or mtd1 without the split |
 
 - **Boot flow:** the kernel boots from the reserved boot slot. If that fails, a backup loader kexecs whatever `/boot` holds. `/boot` is therefore the fallback kernel, and it must stay on a known-good kernel while a new one is being tried.
+- **PID 1 is `/bin/sh /sbin/p105-stage2`, not BusyBox init.** `/etc/inittab` is unused. Stage 1 copies stage2 from the kernel image over the root's copy at every boot, so edits to the root's copy are lost.
+  - Its power-off path (`p105_down`) sends TERM to every process, waits 2 s, sends KILL, syncs, remounts **only `/`** read-only and powers off.
+  - `ipad/cowftl-guard` (started by `cowftl-boot`) unmounts cowftl and detaches it inside that 2 s. Keep it working whenever you change the mounts.
 
 ## 2. Non-Negotiable Safety Rules
 
@@ -89,3 +92,8 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
    - `grep cowftl /proc/mounts` shows `/mnt/cowftl`, `/home/browser` and `/var/lib/p105-prefetch`, and nothing under `/usr`.
    - `free -m` shows no runaway slab or RSS growth.
    - `/tmp/cowftl-boot.log` shows a clean attach, with `0` scrub and `0` bad blocks.
+   - The last power-off was clean:
+     - `/var/log/cowftl-guard.log` ends that shutdown with `detached`;
+     - dmesg has no `EXT4-fs (cowftl0): recovery complete`;
+     - `/sys/kernel/debug/cowftl/stats` shows `replayed 0`.
+5. After any change to `ipad/cowftl-guard`, run `tests/guard_test.sh` on the iPad. It works on a scratch tmpfs and doesn't touch cowftl.
