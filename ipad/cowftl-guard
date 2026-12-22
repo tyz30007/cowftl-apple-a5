@@ -1,0 +1,133 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# cowftl-guard - unmount cowftl's file systems and detach the FTL cleanly
+# when the iPad powers off.
+#
+# Why: PID 1 on the iPad is /bin/sh /sbin/p105-stage2, refreshed from the
+# kernel image at every boot. It handles poweroff/reboot/halt in p105_down:
+#   kill -TERM -1; sleep 2; kill -KILL -1; sleep 1; sync;
+#   mount -o remount,ro /; poweroff -f
+# It never unmounts any other file system. So ext4 on /dev/cowftl0 was still
+# mounted at every power-off: it needed journal recovery at the next mount,
+# and cowftl replayed its log, an unplanned crash recovery at every boot.
+#
+# What this does: started by cowftl-boot after it mounts /dev/cowftl0, it
+# sleeps until it gets a TERM. A TERM counts only if the kernel log shows
+# p105_down's message, so a stray TERM (task-killer, a manual kill) is
+# ignored. In the 2 s before PID 1's KILL, it:
+#   1. gives the processes that got the same TERM up to GRACE to close their
+#      files on the volume;
+#   2. KILLs whatever still uses it (fuser -k -m);
+#   3. unmounts every mount of the device, newest first (the binds, then
+#      /mnt/cowftl). If one can't be unmounted by DEADLINE, it remounts it
+#      read-only, which also closes the journal;
+#   4. if nothing is left mounted, runs `rmmod cowftl`: flush + final commit,
+#      so the next attach replays nothing.
+# Each step goes to $LOG on the root with uptime stamps.
+#
+# Test overrides (tests/guard_test.sh): COWFTL_GUARD_DEV, COWFTL_GUARD_LOG,
+# COWFTL_GUARD_PID, COWFTL_GUARD_RMMOD, COWFTL_GUARD_DOWN_RE, and
+# COWFTL_GUARD_GRACE / COWFTL_GUARD_DEADLINE (hundredths of a second after
+# the TERM).
+
+DEV=${COWFTL_GUARD_DEV:-/dev/cowftl0}
+LOG=${COWFTL_GUARD_LOG:-/var/log/cowftl-guard.log}
+PIDF=${COWFTL_GUARD_PID:-/run/cowftl-guard.pid}
+RMMOD=${COWFTL_GUARD_RMMOD:-rmmod cowftl}
+DOWN_RE=${COWFTL_GUARD_DOWN_RE:-P105: (powering off|no restart on this iPad yet|halt|restarting)}
+GRACE=${COWFTL_GUARD_GRACE:-60}
+DEADLINE=${COWFTL_GUARD_DEADLINE:-140}
+
+cs() { awk '{ printf "%d", $1 * 100 }' /proc/uptime; }
+log() { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$LOG"; }
+
+# mount points of $DEV, newest first; the oldest one
+mounts() { awk -v d="$DEV" '$1 == d { m[++n] = $2 } END { while (n) print m[n--] }' /proc/mounts; }
+first_mount() { awk -v d="$DEV" '$1 == d { print $2; exit }' /proc/mounts; }
+
+# Users of the file system mounted at $1. Never the root's: if $1 is not a
+# mount of $DEV any more, `fuser -m` would mean whatever is under it.
+users() {
+    awk -v d="$DEV" -v m="$1" '$1 == d && $2 == m { f = 1 } END { exit !f }' /proc/mounts || return 1
+    [ "$(stat -c %d "$1" 2>/dev/null)" != "$(stat -c %d /)" ] || return 1
+    fuser -m "$1" 2>/dev/null
+}
+
+down() {
+    trap '' TERM
+    t0=$(cs)
+    log "TERM with the system going down: unmounting $DEV"
+    m=$(first_mount)
+    if [ -z "$m" ]; then
+        log "nothing of $DEV mounted"
+    else
+        # 1. the other processes got the same TERM: let them close their files
+        while [ $(($(cs) - t0)) -lt "$GRACE" ] && [ -n "$(users "$m")" ]; do
+            sleep 0.05
+        done
+        # 2-3. KILL what is left, unmount newest first, until the deadline
+        while :; do
+            p=$(users "$m")
+            if [ -n "$p" ]; then
+                log "killing users of $m:$(echo $p)"
+                fuser -k -m "$m" >/dev/null 2>&1
+                sleep 0.05
+            fi
+            for mp in $(mounts); do
+                umount "$mp" 2>/dev/null && log "unmounted $mp"
+            done
+            m=$(first_mount)
+            [ -z "$m" ] && break
+            if [ $(($(cs) - t0)) -ge "$DEADLINE" ]; then
+                for mp in $(mounts); do
+                    if mount -o remount,ro "$mp" 2>/dev/null; then
+                        log "still busy at the deadline: remounted $mp read-only"
+                    else
+                        log "FAILED: $mp still mounted read-write"
+                    fi
+                done
+                break
+            fi
+            sleep 0.05
+        done
+    fi
+    # 4. a clean detach: flush + final commit
+    if [ -z "$(first_mount)" ]; then
+        if [ "$DEV" != /dev/cowftl0 ] || grep -q '^cowftl ' /proc/modules; then
+            log "detaching: $RMMOD"
+            if $RMMOD >> "$LOG" 2>&1; then log "detached"; else log "FAILED: $RMMOD"; fi
+        fi
+    fi
+    log "done in $(($(cs) - t0))0 ms"
+    rm -f "$PIDF"
+    sync
+    exit 0
+}
+
+on_term() {
+    [ -n "$sp" ] && kill "$sp" 2>/dev/null
+    if dmesg 2>/dev/null | tail -n 100 | grep -qE "$DOWN_RE"; then
+        down
+    fi
+    log "TERM without p105_down's message in the kernel log: ignored"
+}
+
+# one guard at a time
+if [ -f "$PIDF" ]; then
+    op=$(cat "$PIDF" 2>/dev/null)
+    if [ -n "$op" ] && kill -0 "$op" 2>/dev/null &&
+       grep -q cowftl-guard "/proc/$op/cmdline" 2>/dev/null; then
+        echo "cowftl-guard: already running (pid $op)"; exit 0
+    fi
+fi
+echo $$ > "$PIDF"
+
+trap on_term TERM
+trap '' HUP INT
+cd / || exit 1
+log "started (pid $$) for $DEV"
+while :; do
+    sleep 86400 &
+    sp=$!
+    wait $sp
+done

@@ -53,9 +53,9 @@ uninstall() {
     on 'set -e; if grep -q "^cowftl " /proc/modules; then
             grep -q "^/dev/cowftl0 " /proc/mounts && { echo "cowftl0 is mounted: umount it first"; exit 1; }
             rmmod cowftl; echo "unloaded"; fi
-        k=/lib/modules/$(uname -r); rm -f $k/extra/cowftl.ko $k/extra/cowftl.kernel /usr/local/sbin/cowftl-boot
+        k=/lib/modules/$(uname -r); rm -f $k/extra/cowftl.ko $k/extra/cowftl.kernel /usr/local/sbin/cowftl-boot /usr/local/sbin/cowftl-guard
         touch $k/modules.builtin; depmod
-        echo "removed the module and /usr/local/sbin/cowftl-boot (the image hook does nothing without them)"'
+        echo "removed the module, /usr/local/sbin/cowftl-boot and cowftl-guard (the image hook does nothing without them)"'
 }
 
 [ "${1:-install}" = uninstall ] && { uninstall; exit 0; }
@@ -78,6 +78,7 @@ put "$KO" "/lib/modules/$krel/extra/cowftl.ko" 0644
 printf '%s\n' "$kver" > "$TMP/cowftl.kernel"
 put "$TMP/cowftl.kernel" "/lib/modules/$krel/extra/cowftl.kernel" 0644
 put ipad/cowftl-boot /usr/local/sbin/cowftl-boot 0755
+put ipad/cowftl-guard /usr/local/sbin/cowftl-guard 0755
 if ! on '[ -e /etc/cascadia/cowftl.conf ]'; then
     printf '# module parameters for cowftl-boot (insmod cowftl.ko $OPTS)\nOPTS="mtd=apple-nand-raw"\n' > "$TMP/cowftl.conf"
     put "$TMP/cowftl.conf" /etc/cascadia/cowftl.conf 0644

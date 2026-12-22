@@ -61,6 +61,12 @@ if insmod "$KO" $OPTS; then
             mount --bind /mnt/cowftl/home-browser /home/browser 2>/dev/null || true
             mount --bind /mnt/cowftl/p105-prefetch /var/lib/p105-prefetch 2>/dev/null || true
             say "mounted /dev/cowftl0 -> /mnt/cowftl (bind: /home/browser, /var/lib/p105-prefetch)"
+            # PID 1 (p105-stage2) only remounts / read-only at power-off:
+            # cowftl-guard unmounts these and detaches cowftl first.
+            if [ -x /usr/local/sbin/cowftl-guard ]; then
+                setsid /usr/local/sbin/cowftl-guard </dev/null >/dev/null 2>&1 &
+                say "started cowftl-guard (clean unmount + detach at power-off)"
+            fi
             # Fail-safe read-only bind-mounts for hot shared libraries:
             # only overlay when byte size matches the UBIFS original so an
             # apk upgrade on UBIFS is never shadowed by a stale copy.
