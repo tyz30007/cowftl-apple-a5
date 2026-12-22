@@ -1,7 +1,30 @@
-diff --git i/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+From 73779322da0bc5443fe995eb21193cd3722e1bca Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:57:12 +1100
+Subject: [PATCH] a5 apple_mtd: batch read/program API for cowftl (twin-bus)
+
+apple_mtd_read_batch() / apple_mtd_prog_batch(), exported GPL with
+<linux/mtd/apple_mtd.h>, so cowftl can issue 4-page batches across both
+buses; read-cache priming and opposite-bus prefetch of page 0 of the
+next eraseblock.
+
+Status: developed and measured on the 19-20 Dec kernels (#29, #30).
+NOT in the kernel the iPad runs (#28 of 21 Dec): that build used this
+file's previous version plus stage4/patches-perf/0002, and the running
+kernel exports no apple_mtd_*_batch symbol. This file already contains
+patches-perf/0002's apple_mtd.c hunks.
+
+Committed on 22 Dec from the uncommitted worktree (written 20 Dec).
+---
+ .../files/drivers/mtd/nand/apple/apple_mtd.c  | 382 +++++++++++++++++-
+ .../files/include/linux/mtd/apple_mtd.h       |  21 +
+ 2 files changed, 399 insertions(+), 4 deletions(-)
+ create mode 100644 devices/a5/patches/files/include/linux/mtd/apple_mtd.h
+
+diff --git a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
 index d49e3fc..71e2569 100644
---- i/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
-+++ w/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+--- a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
++++ b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
 @@ -44,6 +44,7 @@
  #include <linux/kernel.h>
  #include <linux/module.h>
@@ -455,8 +478,11 @@ index d49e3fc..71e2569 100644
  				break;
  			case AMTD_P0_BLANK:
  				break;
---- /dev/null	2026-12-19 08:04:43.995276263 +1100
-+++ /home/malc/ipad-mini1/cascadia-main/devices/a5/patches/files/include/linux/mtd/apple_mtd.h	2026-12-20 07:37:34.459632117 +1100
+diff --git a/devices/a5/patches/files/include/linux/mtd/apple_mtd.h b/devices/a5/patches/files/include/linux/mtd/apple_mtd.h
+new file mode 100644
+index 0000000..66a21bf
+--- /dev/null
++++ b/devices/a5/patches/files/include/linux/mtd/apple_mtd.h
 @@ -0,0 +1,21 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _LINUX_MTD_APPLE_MTD_H
@@ -479,3 +505,6 @@ index d49e3fc..71e2569 100644
 +			 u32 npages, const u8 *buf);
 +
 +#endif /* _LINUX_MTD_APPLE_MTD_H */
+-- 
+2.56.1
+

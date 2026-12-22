@@ -46,6 +46,7 @@ if grep -q " /mnt/cowftl " /proc/mounts 2>/dev/null; then
 fi
 export LIBSEAT_BACKEND=seatd
 export NO_AT_BRIDGE=1
+[ -f /etc/xdg/labwc/sgx-env.sh ] && . /etc/xdg/labwc/sgx-env.sh
 # the way out from the glass (stage 2 starts it; an image from before it
 # did not)
 if [ -x /usr/local/bin/task-killer ] && ! pidof task-killer >/dev/null; then

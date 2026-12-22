@@ -1,17 +1,36 @@
-diff --git i/devices/a5/initramfs/sbin/p105-stage2 w/devices/a5/initramfs/sbin/p105-stage2
-index 6b204c9..b65d241 100755
---- i/devices/a5/initramfs/sbin/p105-stage2
-+++ w/devices/a5/initramfs/sbin/p105-stage2
-@@ -38,6 +38,36 @@ done
+From 309412ca7581f9826d10ed0fb690ebcbb349fc40 Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:57:12 +1100
+Subject: [PATCH] a5 p105-stage2: governor, VM and network tuning; cowftl-boot
+ earlier
+
+ondemand io_is_busy=1, up_threshold=55, sampling_down_factor=4;
+swappiness 100, vfs_cache_pressure 40, page-cluster 0,
+dirty_background_ratio 5; fq qdisc, 1 MiB socket buffers, TCP Fast
+Open; cowftl-boot started before zram/udevd; fbkeyboard deferred while
+the desktop auto-boots.
+
+Left out on purpose: the worktree's remount of / with
+no_chk_data_crc. The PPN's ECC does not cover bus-capture errors at the
+tightened read timing (apple_ppn.read_if_ctrl), so UBIFS's data CRC is
+the check that catches them (22 Dec review). The cowftl comment no
+longer mentions the retired hotlib bind mounts.
+
+Status: NOT in the image the iPad runs (#28 of 21 Dec). Its stage2 is
+this file as of 1db09af plus stage4/patches-perf/0004.
+---
+ devices/a5/initramfs/sbin/p105-stage2 | 56 ++++++++++++++++++++-------
+ 1 file changed, 42 insertions(+), 14 deletions(-)
+
+diff --git a/devices/a5/initramfs/sbin/p105-stage2 b/devices/a5/initramfs/sbin/p105-stage2
+index 6b204c9..0b26015 100755
+--- a/devices/a5/initramfs/sbin/p105-stage2
++++ b/devices/a5/initramfs/sbin/p105-stage2
+@@ -38,6 +38,31 @@ done
  ROOTTYPE=$(awk '$2=="/"{print $3; exit}' /proc/mounts 2>/dev/null)
  msg "P105: stage2 on $ROOTTYPE root"
  
 +# --------------------------------------------------------- performance tuning --
-+# Apple PPN SLC NAND enforces hardware ECC on every page, so UBIFS software
-+# CRC32 on every 4 KiB data read (chk_data_crc) is redundant CPU overhead.
-+if [ "$ROOTTYPE" = ubifs ]; then
-+    mount -o remount,no_chk_data_crc / 2>/dev/null || true
-+fi
 +# Tune the ondemand cpufreq governor for bursty interactive + DMA I/O workloads
 +# (default up_threshold=95, io_is_busy=0 keeps Cortex-A9 pinned at 500 MHz
 +# during I/O-wait bursts instead of ramping to 1000 MHz).
@@ -39,14 +58,14 @@ index 6b204c9..b65d241 100755
  # Lost when /init was split: the old one-file init set this and the new stage 1
  # did not inherit it, so the prompt went back to "(none)".  It lives here rather
  # than in stage 1 because it is a property of the system that booted, not of
-@@ -223,6 +253,14 @@ else
+@@ -223,6 +248,14 @@ else
      msg "P105: dropbear not installed (run scripts/add-dropbear.sh)"
  fi
  
 +# ---------------------------------------------------------------- cowftl ---
-+# Start cowftl-boot early (in parallel with zram + udevd) so /mnt/cowftl and
-+# its hotlibs bind-mounts (libgallium, libwebkit2gtk, libgtk-3) are ready
-+# before labwc launches. /etc/cascadia/cowftl.off turns it off cleanly.
++# Start cowftl-boot early (in parallel with zram + udevd) so /mnt/cowftl
++# (Mesa shader cache, /home/browser) is mounted before labwc launches.
++# /etc/cascadia/cowftl.off turns it off cleanly.
 +if [ -x /usr/local/sbin/cowftl-boot ]; then
 +    setsid /usr/local/sbin/cowftl-boot >/tmp/cowftl-boot.log 2>&1 </dev/null &
 +fi
@@ -54,7 +73,7 @@ index 6b204c9..b65d241 100755
  # --------------------------------------------------------------- zram swap ---
  # Compressed RAM swap gives a 512 MiB tablet OOM headroom with zero NAND wear.
  # Only arm reset cleanup after our own disksize write succeeds, and recheck
-@@ -250,7 +288,7 @@ if [ -d /sys/block/zram0 ] && [ -b /dev/zram0 ] && command -v mkswap >/dev/null
+@@ -250,7 +283,7 @@ if [ -d /sys/block/zram0 ] && [ -b /dev/zram0 ] && command -v mkswap >/dev/null
                  zram_fail="swapon"
              fi
              if [ -z "$zram_fail" ]; then
@@ -63,7 +82,7 @@ index 6b204c9..b65d241 100755
                  echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
                  msg "P105: zram0 swap active (256M)"
              else
-@@ -362,11 +400,15 @@ if command -v fbkeyboard >/dev/null 2>&1; then
+@@ -362,11 +395,15 @@ if command -v fbkeyboard >/dev/null 2>&1; then
          [ -f "$f" ] && font=$f && break
      done
      if [ -n "$ts" ] && [ -n "$font" ]; then
@@ -83,7 +102,7 @@ index 6b204c9..b65d241 100755
      else
          msg "P105: fbkeyboard installed, but no touchscreen ($ts) or font ($font)"
      fi
-@@ -389,15 +431,6 @@ if [ -x /usr/local/bin/task-killer ]; then
+@@ -389,15 +426,6 @@ if [ -x /usr/local/bin/task-killer ]; then
      setsid /usr/local/bin/task-killer >/tmp/task-killer.log 2>&1 </dev/null &
  fi
  
@@ -99,3 +118,6 @@ index 6b204c9..b65d241 100755
  # ----------------------------------------------------------------- Wi-Fi ---
  # `wifi auto on` leaves /etc/wifi/auto: join the remembered networks.  In the
  # background -- it waits for wlan0, which brcmfmac makes a few seconds in.
+-- 
+2.56.1
+

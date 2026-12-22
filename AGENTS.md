@@ -64,7 +64,7 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
 | `ftl_sim.c` / `ftl_simmtd.c` | NAND simulator: userspace for host tests, and an MTD module for KVM power-loss runs |
 | `patches/0001-*.patch` | `apple_mtd.c` + `apple_mtd.h`: `apple_mtd_read_batch()` / `apple_mtd_prog_batch()` exports |
 | `patches/0002-*.patch` | `irq-apple-aic1.c` (`wmb()` in EOI, `.irq_set_affinity`) + `i2c-s5l8940x.c` APB write flush |
-| `patches/0003-*.patch` | `p105-stage2`: early `cowftl-boot`, governor and sysctl tuning, deferred `fbkeyboard`. Its UBIFS `no_chk_data_crc` remount must be dropped (see README). |
+| `patches/0003-*.patch` | `p105-stage2`: early `cowftl-boot`, governor and sysctl tuning, deferred `fbkeyboard`. It does not remount `/` with `no_chk_data_crc`; don't add that back (see README). |
 
 ## 4. Coding & Kernel Conventions
 

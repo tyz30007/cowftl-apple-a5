@@ -106,8 +106,9 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
   - Uncompressed data pages carry no checksum.
   - If you run `apple_ppn.read_if_ctrl` tighter than stock, a bus-capture error on those pages goes undetected.
 - **Patches.**
-  - The three patches were cut from an uncommitted Cascadia worktree. As of 22 Dec 2026 they don't apply cleanly to upstream Cascadia and need regenerating.
-  - Patch 0003 also remounts the UBIFS root with `no_chk_data_crc`. Drop that hunk: the NAND's ECC doesn't cover bus-capture errors, so the UBIFS data CRC is the check that catches them.
+  - Regenerated on 22 Dec 2026 with `git format-patch` from three commits on the author's Project-Cascadia branch `orchard-improvements`. They apply, in order, to its base `6acb8be`. That base isn't published yet, so on upstream Cascadia they still need rebasing.
+  - Patch 0003 no longer remounts the UBIFS root with `no_chk_data_crc`. The NAND's ECC doesn't cover bus-capture errors, so the UBIFS data CRC is the check that catches them.
+  - **The kernel the author's iPad runs now (21 Dec build) contains none of the three patches.** The 21 Dec rebuild used older copies of those files. Patches 0001 and 0002 were measured on the 19–20 Dec kernels (the batched-I/O figures above), and that kernel had them. With the current kernel, cowftl uses page-at-a-time I/O.
 - **Power-off.** PID 1 on the iPad (`/sbin/p105-stage2`) remounts only `/` read-only before it powers off. `ipad/cowftl-guard`, which `cowftl-boot` starts, unmounts the cowftl mounts and runs `rmmod cowftl` inside PID 1's 2-second window, and logs to `/var/log/cowftl-guard.log`. Without it, every power-off left ext4 needing journal recovery and cowftl replaying its log. Verified on 22 Dec: done in 250 ms, and at the next boot there was no ext4 recovery and 0 log entries replayed. Its on-device test is `tests/guard_test.sh`.
 - **Hot-library bind mounts (deprecated).** If `/mnt/cowftl/hotlibs/manifest.txt` exists, `ipad/cowftl-boot` bind-mounts copies of the four largest desktop libraries from cowftl over `/usr/lib`. Don't create that manifest, for two reasons:
   - `rename()` onto a bind-mounted file fails with `EBUSY`, so `apk` can't upgrade those packages while the copies are mounted;
@@ -149,7 +150,7 @@ make test
 ```
 
 ### 2. Cross-compiling `cowftl.ko` for ARMv7 (`P105AP` / kernel 6.12)
-Apply `patches/0001-apple-mtd-twin-bus-batch-io.patch` and `patches/0002-aic1-irq-eoi-affinity-and-i2c-flush.patch` to your Cascadia A5 Linux tree (see [Status](#status-and-known-limitations): they may need rebasing). Build your kernel (`zImage`), then build the out-of-tree module against that kernel build tree:
+Apply `patches/0001-apple-mtd-twin-bus-batch-io.patch` and `patches/0002-aic1-irq-eoi-affinity-and-i2c-flush.patch` to your Cascadia A5 Linux tree (see [Status](#status-and-known-limitations): they apply to Project-Cascadia `6acb8be` and may need rebasing elsewhere). Build your kernel (`zImage`), then build the out-of-tree module against that kernel build tree:
 
 ```bash
 make -C /path/to/linux-build M="$PWD" ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- modules

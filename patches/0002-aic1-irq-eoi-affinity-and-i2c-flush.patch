@@ -1,7 +1,43 @@
-diff --git i/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c w/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
+From 2133b7c5f5c39d1501cfeea52c3452158bb1e33b Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:57:12 +1100
+Subject: [PATCH] a5 aic1 + i2c: wmb in EOI, irq_set_affinity, posted-write
+ flush
+
+irq-apple-aic1.c: wmb() in aic1_irq_eoi(), .irq_set_affinity on
+aic1_chip for dual-core IRQ balancing, no dead CPU0 0x2004 reads, no
+boot mdelay(50). i2c-s5l8940x.c (files-sandcastle-port): flush posted
+APB writes; this hunk existed only in the published patch 0002, made
+directly in stage4/real-slim on 20 Dec and wiped by the 21 Dec rebuild.
+
+Status: on the 20 Dec kernel (#30) idle spurious Err IRQs went from
++41..52 to +1 per 5 s. NOT in the kernel the iPad runs (#28 of 21 Dec),
+which has the previous aic1 file plus stage4/patches-perf/0003.
+
+Committed on 22 Dec from the uncommitted worktree.
+---
+ .../drivers/i2c/busses/i2c-s5l8940x.c         |  3 +
+ .../files/drivers/irqchip/irq-apple-aic1.c    | 94 ++++++++++++++-----
+ 2 files changed, 75 insertions(+), 22 deletions(-)
+
+diff --git a/devices/a5/patches/files-sandcastle-port/drivers/i2c/busses/i2c-s5l8940x.c b/devices/a5/patches/files-sandcastle-port/drivers/i2c/busses/i2c-s5l8940x.c
+index 4ea49d8..8abb5fc 100644
+--- a/devices/a5/patches/files-sandcastle-port/drivers/i2c/busses/i2c-s5l8940x.c
++++ b/devices/a5/patches/files-sandcastle-port/drivers/i2c/busses/i2c-s5l8940x.c
+@@ -170,6 +170,9 @@ static irqreturn_t apple_s5l8940x_i2c_irq(int irq, void *dev_id)
+             complete(&i2c->done);
+     }
+ 
++    /* Flush posted APB IRQ clear/mask writes before AIC1 EOI unmasks the line */
++    (void)readl(i2c->base + REG_IRQMASK);
++
+     spin_unlock_irqrestore(&i2c->lock, flags);
+ 
+     return IRQ_HANDLED;
+diff --git a/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c b/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
 index 49f3826..59ae4c4 100644
---- i/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
-+++ w/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
+--- a/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
++++ b/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
 @@ -123,6 +123,8 @@ struct apple_aic1 {
  	void __iomem		*base;
  	unsigned int		nr_irq;
@@ -144,15 +180,6 @@ index 49f3826..59ae4c4 100644
  		aic1_tmr_win = AIC1_ALIAS_WINDOW;
  		pr_err("AIC-TIMER: FAIL -- no timer event in either window; the tick stays on USB SOF.\n");
  		return 0;
---- /home/malc/ipad-mini1/cascadia-main/devices/a5/patches/files-sandcastle-port/drivers/i2c/busses/i2c-s5l8940x.c	2026-11-21 15:52:11.266700053 +1100
-+++ /home/malc/ipad-mini1/stage4/real-slim/drivers/i2c/busses/i2c-s5l8940x.c	2026-12-20 09:00:13.374047807 +1100
-@@ -170,6 +170,9 @@
-             complete(&i2c->done);
-     }
- 
-+    /* Flush posted APB IRQ clear/mask writes before AIC1 EOI unmasks the line */
-+    (void)readl(i2c->base + REG_IRQMASK);
-+
-     spin_unlock_irqrestore(&i2c->lock, flags);
- 
-     return IRQ_HANDLED;
+-- 
+2.56.1
+
