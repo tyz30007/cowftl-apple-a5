@@ -112,6 +112,7 @@ struct env {
 	u32 *npend, *cpend;
 	u32 next_ver;
 	u32 hot;		/* workload writes/trims only lbas below this (0 = all) */
+	u32 comp_end;		/* lbas below this get contents that compress */
 	u8 *wbuf, *rbuf;
 };
 
@@ -126,7 +127,8 @@ static void fill(const struct env *e, u32 lba, u32 ver, u8 *b)
 	put_unaligned_le32(lba, b);
 	put_unaligned_le32(ver, b + 4);
 	for (i = 8; i < e->geo.sec_size; i += 4) {
-		x = x * 1103515245U + 12345U;
+		if (lba >= e->comp_end || i < 64)
+			x = x * 1103515245U + 12345U;
 		put_unaligned_le32(x, b + i);
 	}
 }
@@ -3330,6 +3332,208 @@ static int t_v6_batch_space(void)
 	return 0;
 }
 
+/* ---- a commit inside GC, and GC inside a flush --------------------------------- */
+
+/*
+ * The streams commit at the watermarks, so GC can commit while it copies a
+ * block, and so can whatever makes room by GC. That commit reads log pages into
+ * pg_b, writes out and empties the user stream's staged slots, and sorts and
+ * resets memdelta: nobody up the call chain may go on with a page, a slot count
+ * or a memdelta entry from before.
+ *
+ * Every case builds the same volume each time: blocks of old data with holes,
+ * and small synced writes that are live only in the log. Then the commit
+ * watermark is put where the commit falls inside the operation under test.
+ */
+enum { NC_GC, NC_STEP, NC_WL, NC_FLUSH, NC_PRE_EVAC };
+
+enum { NC_RAW, NC_COMP, NC_COMP_OFF };	/* old data; OFF: mounted with compress=0 since */
+#define NC_NO_COMMIT	1000		/* slack: GC, but no commit */
+
+struct nc_case {
+	const char *name;
+	int op, data;
+	u32 keep;		/* sectors that stay live in a page of old data */
+	u32 batch;		/* write_batch */
+	u32 nlog;		/* sectors live in the log */
+	u32 nsync;		/* ... after this many synced writes */
+	u32 slack;		/* memdelta entries left until the watermark */
+};
+
+static const struct nc_case nc_gc[] = {
+	{ "GC, raw block", NC_GC, NC_RAW, 3, 4, 50, 90, 0 },
+	{ "GC, compressed block", NC_GC, NC_COMP, 10, 4, 50, 90, 0 },
+	{ "GC, compressed block, compress=0", NC_GC, NC_COMP_OFF, 3, 4, 50, 90, 0 },
+	{ "GC step, raw block", NC_STEP, NC_RAW, 3, 1, 50, 90, 1 },
+	{ "GC step, compressed block", NC_STEP, NC_COMP, 10, 1, 50, 90, 1 },
+	{ "GC step, compressed block, compress=0", NC_STEP, NC_COMP_OFF, 3, 1, 50, 90, 1 },
+	{ "wear levelling, raw block", NC_WL, NC_RAW, 3, 4, 50, 90, 0 },
+	{ "wear levelling, compressed block", NC_WL, NC_COMP, 10, 4, 50, 90, 0 },
+};
+#define NC_LOG_LBA	1000	/* the synced writes */
+#define NC_NEW_LBA	1100	/* written, not flushed yet */
+
+static int nc_build(struct env *e, const struct nc_case *c)
+{
+	struct ftl_params par = {
+		.memdelta_max = 1024, .write_batch = c->batch,
+		.user_sectors = NC_NEW_LBA + 100,
+		.inline_defer = true, .compress = true, .comp_inline = true,
+		.ext_log = true, .hotcold = true, .dualbus = true,
+		.cbw_gc = true, .zero_elide = true, .pre_erase = true,
+		.fast_cksum = true, .varint_leaves = true, .inc_gc = true,
+		.cascade_codec = true, .cdata_cache = true,
+	};
+	u32 i, n = c->data == NC_RAW ? 6 * 15 * 4 : 4 * 15 * 16;	/* whole blocks */
+	struct ftl *f;
+
+	CHECK(env_init(e, 16384, 16, 64, 4096, &par, 91) == 0, "init");
+	e->comp_end = c->data == NC_RAW ? 0 : n;
+	CHECK(do_format(e) == 0, "format");
+	for (i = 0; i < n; i++)
+		CHECK(op_write(e, i) == 0, "old data %u", i);
+	CHECK(op_flush(e) == 0, "flush");
+	/*
+	 * Holes such that the batches of a GC stream end inside a source page.
+	 * Of the raw pages (four sectors) only every other one stays, so that GC
+	 * reads them one by one and not through rbuf. A compressed page has 16
+	 * sectors; after a mount GC takes such a block only once it is emptier
+	 * than a raw one.
+	 */
+	for (i = 0; i < n; i++)
+		if (c->data == NC_RAW ? (i / 4) % 2 || i % 4 >= c->keep : i % 16 >= c->keep)
+			CHECK(op_trim(e, i, 1) == 0, "hole %u", i);
+	CHECK(op_flush(e) == 0 && commit_now(e) == 0, "commit");
+	if (c->data == NC_COMP_OFF) {
+		CHECK(do_unmount(e) == 0, "unmount");
+		e->par.compress = false;
+		CHECK(do_mount(e) == 0, "mount with compress=0");
+	}
+	f = e->ftl;
+	mutex_lock(&f->lock);
+	for (i = 0; i < e->geo.nblocks; i++)	/* leave GC only the old data */
+		if (f->bi[i].state == FTL_BS_CLOSED && f->bi[i].kind == FTL_BK_NODE)
+			CHECK(ftl_gc_block(f, i) == 0, "GC of node block %u", i);
+	mutex_unlock(&f->lock);
+
+	/* highest lba first: sorting memdelta moves every entry */
+	for (i = 0; i < c->nsync; i++) {
+		CHECK(op_write(e, NC_LOG_LBA + (c->nsync - 1 - i) % c->nlog) == 0,
+		      "small write %u", i);
+		if (i % 3 == 2 || i + 1 == c->nsync)
+			CHECK(op_flush(e) == 0, "sync %u", i);
+	}
+	CHECK(live_in_log(e) == c->nlog, "%u sectors live in the log", live_in_log(e));
+	if (c->nsync > c->nlog)		/* the commit has to read log pages */
+		CHECK(f->ic_arena_pos + 4096 > f->ic_arena_size,
+		      "the inline cache still has room");
+	if (c->op == NC_FLUSH)
+		for (i = 0; i < 13; i++)
+			CHECK(op_write(e, NC_NEW_LBA + i) == 0, "staged %u", i);
+	if (c->op == NC_WL) {
+		for (i = 0; i < e->geo.nblocks && f->bi[i].state != FTL_BS_FREE; i++)
+			;
+		CHECK(i < e->geo.nblocks, "a free block");
+		f->bi[i].ec += 50;	/* something to level */
+	} else if (c->op == NC_STEP) {
+		f->reserve = f->nfree - 4;	/* the worker starts to collect */
+	} else if (c->op != NC_GC) {
+		f->reserve = f->nfree - 1;	/* as on a full volume */
+	}
+	CHECK(!ftl_need_commit(f), "a commit is due already");
+	f->md_hiwat = f->md.n + c->slack;
+	return 0;
+}
+
+static int nc_op(struct env *e, const struct nc_case *c)
+{
+	struct ftl *f = e->ftl;
+	u64 blocks = f->stats.gc_data_blocks;
+	u32 i;
+	int ret;
+
+	if (c->op == NC_FLUSH)
+		return op_flush(e);
+	mutex_lock(&f->lock);
+	switch (c->op) {
+	case NC_GC:
+		ret = ftl_gc_one(f);
+		break;
+	case NC_WL:
+		ret = ftl_wear_level(f, 8);
+		break;
+	default:		/* the background worker, until it has emptied a block */
+		for (i = 0, ret = 0; i < 16 && !ret && f->stats.gc_data_blocks == blocks; i++)
+			ret = ftl_maintain(f, false);
+	}
+	mutex_unlock(&f->lock);
+	return ret;
+}
+
+static int nc_check(struct env *e, const struct nc_case *c, s64 cut, int tear, u32 *nops)
+{
+	u64 commits, moved, nodes, ops;
+	u32 i;
+	int ret;
+
+	CHECK(nc_build(e, c) == 0, "%s: setup", c->name);
+	commits = e->ftl->stats.commits;
+	moved = e->ftl->stats.gc_moved;
+	nodes = e->ftl->stats.gc_node_blocks;	/* GC of those commits on its own */
+	ops = e->sim->ops;
+	e->sim->tear_mode = tear;
+	ftl_sim_cut_after(e->sim, cut);
+	ret = nc_op(e, c);
+	if (cut < 0) {
+		CHECK(ret == 0, "%s: %d", c->name, ret);
+		CHECK((e->ftl->stats.commits > commits) == (c->slack != NC_NO_COMMIT) &&
+		      e->ftl->stats.gc_moved > moved && e->ftl->stats.gc_node_blocks == nodes,
+		      "%s: %llu commits, %llu sectors moved, %llu node blocks", c->name,
+		      (unsigned long long)(e->ftl->stats.commits - commits),
+		      (unsigned long long)(e->ftl->stats.gc_moved - moved),
+		      (unsigned long long)(e->ftl->stats.gc_node_blocks - nodes));
+		CHECK(verify_all(e) == 0, "%s: data", c->name);
+		CHECK(check_structure(e) == 0, "%s: structure", c->name);
+		*nops = (u32)(e->sim->ops - ops);
+	}
+	do_crash(e);
+	ftl_sim_power_on(e->sim);
+	CHECK(do_mount(e) == 0, "%s: mount, cut %lld/%d", c->name, (long long)cut, tear);
+	CHECK(verify_crash(e) == 0, "%s: data, cut %lld/%d", c->name, (long long)cut, tear);
+	CHECK(check_structure(e) == 0, "%s: structure, cut %lld/%d", c->name,
+	      (long long)cut, tear);
+	/* and it goes on working */
+	for (i = 0; i < 40; i++)
+		CHECK(op_write(e, NC_LOG_LBA + rnd_below(120)) == 0, "write");
+	CHECK(op_flush(e) == 0 && verify_all(e) == 0, "%s: afterwards", c->name);
+	return 0;
+}
+
+/* Run one case; @cut >= 0: power off at that program/erase inside the operation. */
+static int nc_run(const struct nc_case *c, s64 cut, int tear, u32 *nops)
+{
+	struct env e;
+	int ret = nc_check(&e, c, cut, tear, nops);
+
+	env_free(&e);		/* also after a failure: the next case runs too */
+	return ret;
+}
+
+static int nc_all(const struct nc_case *c, u32 n)
+{
+	u32 i, nops;
+	int bad = 0;
+
+	for (i = 0; i < n; i++)
+		bad |= nc_run(&c[i], -1, -1, &nops);
+	return bad;
+}
+
+static int t_nested_commit_gc(void)
+{
+	return nc_all(nc_gc, ARRAY_SIZE(nc_gc));
+}
+
 static const struct tdef tests[] = {
 	{ "basic", t_basic },
 	{ "coalesce", t_coalesce },
@@ -3378,6 +3582,7 @@ static const struct tdef tests[] = {
 	{ "v6_crash_sweep", t_v6_crash_sweep },
 	{ "v6_cstream_batch", t_v6_cstream_batch },
 	{ "v6_batch_space", t_v6_batch_space },
+	{ "nested_commit_gc", t_nested_commit_gc },
 };
 
 int main(int argc, char **argv)

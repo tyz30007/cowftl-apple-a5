@@ -528,6 +528,7 @@ struct ftl {
 	u8 *pg_a;		/* node writes, superblock, EC, summaries */
 	u8 *pg_b;		/* data reads, GC page reads, mount scans */
 	u32 pg_b_page;		/* cached full data page in pg_b, or FTL_PPA_NONE */
+	u8 *gc_pg;		/* GC source page: a commit nested in GC reuses pg_b */
 	u8 *rbuf;		/* multi-page batch read DMA buffer */
 	u32 rbuf_pages;		/* capacity of rbuf in NAND pages */
 	u8 *lz4_work;		/* FTL_LZ4_WORKMEM_SIZE scratch for LZ4 compress */

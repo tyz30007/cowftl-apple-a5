@@ -1049,10 +1049,12 @@ struct ftl *ftl_create(const struct ftl_geo *geo, const struct ftl_nand_ops *ops
 	ftl->gc_live_pgs = ftl_vzalloc(sizeof(u32) * ftl->gc_pg_words);
 	ftl->pg_a = ftl_dma_alloc(geo->page_size);
 	ftl->pg_b = ftl_dma_alloc(geo->page_size);
+	ftl->gc_pg = ftl_dma_alloc(geo->page_size);
 	ftl->gc_p2l = ftl_vzalloc(sizeof(u32) * geo->ppb *
 				  max(geo->spp, FTL_COMP_MAX_SLOTS));
 	if (!ftl->bi || !ftl->bmap_free || !ftl->bmap_erased || !ftl->bmap_closed ||
-	    !ftl->gc_live_pgs || !ftl->pg_a || !ftl->pg_b || !ftl->gc_p2l)
+	    !ftl->gc_live_pgs || !ftl->pg_a || !ftl->pg_b || !ftl->gc_pg ||
+	    !ftl->gc_p2l)
 		goto err;
 	if (ops && ops->read_pages) {
 		u32 bp;
@@ -1250,6 +1252,7 @@ void ftl_destroy(struct ftl *ftl)
 	ftl_vfree(ftl->bmap_free);
 	ftl_dma_free(ftl->pg_a);
 	ftl_dma_free(ftl->pg_b);
+	ftl_dma_free(ftl->gc_pg);
 	ftl_vfree(ftl->bi);
 	ftl_btree_free(ftl);
 	ftl_log_free(ftl);
@@ -2068,14 +2071,14 @@ static int gc_data_block(struct ftl *ftl, u32 victim, int sid)
 				if (!pbuf) {
 					ret = ftl_nand_read(ftl,
 							    ftl_blk_page(ftl, victim, pg),
-							    0, ftl->pg_b, g->page_size);
+							    0, ftl->gc_pg, g->page_size);
 					if (ret < 0) {
 						pr_err("GC: unreadable page %u of block %u\n",
 						       pg, victim);
 						ftl->bi[victim].flags |= FTL_BF_NOGC;
 						return ret;
 					}
-					pbuf = ftl->pg_b;
+					pbuf = ftl->gc_pg;
 				}
 			}
 			ret = ftl_stream_add(ftl, sid, lba,
@@ -2142,14 +2145,14 @@ static int gc_cdata_block(struct ftl *ftl, u32 victim, int sid)
 				continue;
 			if (!have_page) {
 				ret = ftl_nand_read(ftl, ftl_blk_page(ftl, victim, pg),
-						    0, ftl->pg_b, g->page_size);
-				if (ret < 0 || !ftl_cdata_check(ftl, ftl->pg_b)) {
+						    0, ftl->gc_pg, g->page_size);
+				if (ret < 0 || !ftl_cdata_check(ftl, ftl->gc_pg)) {
 					pr_err("GC: unreadable cdata page %u of block %u\n",
 					       pg, victim);
 					ftl->bi[victim].flags |= FTL_BF_NOGC;
 					return ret < 0 ? ret : -EUCLEAN;
 				}
-				nslots = get_unaligned_le32(ftl->pg_b + FTL_H_W0) & 0xffffU;
+				nslots = get_unaligned_le32(ftl->gc_pg + FTL_H_W0) & 0xffffU;
 				have_page = true;
 			}
 			if (s >= nslots) {
@@ -2157,8 +2160,8 @@ static int gc_cdata_block(struct ftl *ftl, u32 victim, int sid)
 				return -EUCLEAN;
 			}
 			if (ftl->cmax_slots && sid != FTL_ST_WL) {
-				u32 off = get_unaligned_le16(ftl->pg_b + FTL_HDR_SIZE + s * 4);
-				u16 raw_clen = get_unaligned_le16(ftl->pg_b + FTL_HDR_SIZE + s * 4 + 2);
+				u32 off = get_unaligned_le16(ftl->gc_pg + FTL_HDR_SIZE + s * 4);
+				u16 raw_clen = get_unaligned_le16(ftl->gc_pg + FTL_HDR_SIZE + s * 4 + 2);
 				u32 clen;
 				u8 codec;
 
@@ -2169,11 +2172,11 @@ static int gc_cdata_block(struct ftl *ftl, u32 victim, int sid)
 					return -EUCLEAN;
 				}
 				ret = ftl_cstream_add_raw(ftl, FTL_CST_GC, lba,
-							  ftl->pg_b + off, clen,
+							  ftl->gc_pg + off, clen,
 							  codec, ppa);
 			} else {
 				/* Fallback (e.g. WL stream or compression disabled): decompress */
-				ret = ftl_cdata_decode_slot(ftl, ftl->pg_b, s,
+				ret = ftl_cdata_decode_slot(ftl, ftl->gc_pg, s,
 							    ftl->comp_tmp);
 				if (ret < 0)
 					return ret;
@@ -2391,12 +2394,12 @@ int ftl_gc_step(struct ftl *ftl, u32 page_budget)
 					if (!pbuf) {
 						ret = ftl_nand_read(ftl,
 								    ftl_blk_page(ftl, c->victim, pg),
-								    0, ftl->pg_b, g->page_size);
+								    0, ftl->gc_pg, g->page_size);
 						if (ret < 0) {
 							ftl->bi[c->victim].flags |= FTL_BF_NOGC;
 							goto abort_cur;
 						}
-						pbuf = ftl->pg_b;
+						pbuf = ftl->gc_pg;
 					}
 				}
 				ret = ftl_stream_add(ftl, c->sid, lba,
@@ -2431,13 +2434,13 @@ int ftl_gc_step(struct ftl *ftl, u32 page_budget)
 				if (!have_page) {
 					ret = ftl_nand_read(ftl,
 							    ftl_blk_page(ftl, c->victim, pg),
-							    0, ftl->pg_b, g->page_size);
-					if (ret < 0 || !ftl_cdata_check(ftl, ftl->pg_b)) {
+							    0, ftl->gc_pg, g->page_size);
+					if (ret < 0 || !ftl_cdata_check(ftl, ftl->gc_pg)) {
 						ftl->bi[c->victim].flags |= FTL_BF_NOGC;
 						ret = ret < 0 ? ret : -EUCLEAN;
 						goto abort_cur;
 					}
-					nslots = get_unaligned_le32(ftl->pg_b + FTL_H_W0) & 0xffffU;
+					nslots = get_unaligned_le32(ftl->gc_pg + FTL_H_W0) & 0xffffU;
 					have_page = true;
 				}
 				if (s >= nslots) {
@@ -2446,8 +2449,8 @@ int ftl_gc_step(struct ftl *ftl, u32 page_budget)
 					goto abort_cur;
 				}
 				if (ftl->cmax_slots) {
-					u32 off = get_unaligned_le16(ftl->pg_b + FTL_HDR_SIZE + s * 4);
-					u16 raw_clen = get_unaligned_le16(ftl->pg_b + FTL_HDR_SIZE + s * 4 + 2);
+					u32 off = get_unaligned_le16(ftl->gc_pg + FTL_HDR_SIZE + s * 4);
+					u16 raw_clen = get_unaligned_le16(ftl->gc_pg + FTL_HDR_SIZE + s * 4 + 2);
 					u32 clen;
 					u8 codec;
 
@@ -2459,10 +2462,10 @@ int ftl_gc_step(struct ftl *ftl, u32 page_budget)
 						goto abort_cur;
 					}
 					ret = ftl_cstream_add_raw(ftl, FTL_CST_GC, lba,
-								  ftl->pg_b + off, clen,
+								  ftl->gc_pg + off, clen,
 								  codec, ppa);
 				} else {
-					ret = ftl_cdata_decode_slot(ftl, ftl->pg_b, s,
+					ret = ftl_cdata_decode_slot(ftl, ftl->gc_pg, s,
 								    ftl->comp_tmp);
 					if (ret < 0)
 						goto abort_cur;
