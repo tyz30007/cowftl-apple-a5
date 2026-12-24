@@ -3373,6 +3373,12 @@ static const struct nc_case nc_gc[] = {
 static const struct nc_case nc_flush[] = {
 	{ "flush of 13 sectors", NC_FLUSH, NC_RAW, 3, 4, 40, 40, 1 },
 };
+static const struct nc_case nc_pre_evac[] = {
+	{ "pre-evacuation, 1-page batches", NC_PRE_EVAC, NC_RAW, 3, 1, 62, 62, 1 },
+	{ "pre-evacuation, 2-page batches", NC_PRE_EVAC, NC_RAW, 3, 2, 62, 62, 1 },
+	{ "pre-evacuation, compress=0", NC_PRE_EVAC, NC_COMP_OFF, 1, 1, 62, 62, NC_NO_COMMIT },
+};
+
 #define NC_LOG_LBA	1000	/* the synced writes */
 #define NC_NEW_LBA	1100	/* written, not flushed yet */
 
@@ -3542,6 +3548,11 @@ static int t_nested_commit_flush(void)
 	return nc_all(nc_flush, ARRAY_SIZE(nc_flush));
 }
 
+static int t_nested_commit_pre_evac(void)
+{
+	return nc_all(nc_pre_evac, ARRAY_SIZE(nc_pre_evac));
+}
+
 static const struct tdef tests[] = {
 	{ "basic", t_basic },
 	{ "coalesce", t_coalesce },
@@ -3592,6 +3603,7 @@ static const struct tdef tests[] = {
 	{ "v6_batch_space", t_v6_batch_space },
 	{ "nested_commit_gc", t_nested_commit_gc },
 	{ "nested_commit_flush", t_nested_commit_flush },
+	{ "nested_commit_pre_evac", t_nested_commit_pre_evac },
 };
 
 int main(int argc, char **argv)

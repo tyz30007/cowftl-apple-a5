@@ -2655,13 +2655,17 @@ int ftl_pre_evacuate_step(struct ftl *ftl, u32 max_pages)
 			continue;
 		if (user_streams_have(ftl, e->lba))
 			continue;
-		if (!ic_read(ftl, e->ppa, ftl->comp_tmp))
-			continue;
 		if (s->nslots + 1 >= s->cap_pages * g->spp) {
+			u64 commits = ftl->stats.commits;
+
 			ret = ftl_user_space_sid(ftl, FTL_ST_USER);
 			if (ret)
 				return ret;
+			if (ftl->stats.commits != commits)
+				break;	/* it moved everything; @e is gone */
 		}
+		if (!ic_read(ftl, e->ppa, ftl->comp_tmp))
+			continue;
 		ret = ftl_stream_add(ftl, FTL_ST_USER, e->lba, ftl->comp_tmp,
 				     FTL_PPA_NONE);
 		if (ret)
