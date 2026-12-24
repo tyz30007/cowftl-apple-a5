@@ -2496,6 +2496,8 @@ static int flush_inline(struct ftl *ftl)
 		ret = ftl_user_space_sid(ftl, FTL_ST_USER);
 		if (ret)
 			return ret;
+		/* GC in there may have committed, which writes out what is staged */
+		full_slots = (s->nslots / g->spp) * g->spp;
 		ret = stream_program_chunk(ftl, FTL_ST_USER, full_slots);
 		if (ret)
 			return ret;

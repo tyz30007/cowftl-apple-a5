@@ -3370,6 +3370,9 @@ static const struct nc_case nc_gc[] = {
 	{ "wear levelling, raw block", NC_WL, NC_RAW, 3, 4, 50, 90, 0 },
 	{ "wear levelling, compressed block", NC_WL, NC_COMP, 10, 4, 50, 90, 0 },
 };
+static const struct nc_case nc_flush[] = {
+	{ "flush of 13 sectors", NC_FLUSH, NC_RAW, 3, 4, 40, 40, 1 },
+};
 #define NC_LOG_LBA	1000	/* the synced writes */
 #define NC_NEW_LBA	1100	/* written, not flushed yet */
 
@@ -3534,6 +3537,11 @@ static int t_nested_commit_gc(void)
 	return nc_all(nc_gc, ARRAY_SIZE(nc_gc));
 }
 
+static int t_nested_commit_flush(void)
+{
+	return nc_all(nc_flush, ARRAY_SIZE(nc_flush));
+}
+
 static const struct tdef tests[] = {
 	{ "basic", t_basic },
 	{ "coalesce", t_coalesce },
@@ -3583,6 +3591,7 @@ static const struct tdef tests[] = {
 	{ "v6_cstream_batch", t_v6_cstream_batch },
 	{ "v6_batch_space", t_v6_batch_space },
 	{ "nested_commit_gc", t_nested_commit_gc },
+	{ "nested_commit_flush", t_nested_commit_flush },
 };
 
 int main(int argc, char **argv)
