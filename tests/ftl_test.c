@@ -3244,6 +3244,92 @@ static int t_crash_cycle_tight(void)
 	return t_crash_cycle(&crash_ipad_tight, 25, 2500);
 }
 
+/*
+ * A batch of staged raw pages can cross the end of the open block.  Room for
+ * the block that needs has to be made first: without that the allocation fails
+ * with -ENOSPC whenever the free blocks are down to the reserve, although GC
+ * could free plenty (half of the volume is never written here).
+ */
+static int t_v6_batch_space(void)
+{
+	struct ftl_params par = {
+		.memdelta_max = 4096,
+		.op_percent = 7,
+		.inline_defer = true,
+		.compress = true,
+		.comp_inline = true,
+		.ext_log = true,
+		.hotcold = true,
+		.dualbus = true,
+		.cbw_gc = true,
+		.zero_elide = true,
+		.pre_erase = true,
+		.write_batch = 4,
+		.fast_cksum = true,
+		.varint_leaves = true,
+		.inc_gc = true,
+		.cascade_codec = true,
+		.cdata_cache = true,
+	};
+	struct ftl_geo geo;
+	struct ftl_sim *sim;
+	struct ftl *f;
+	u32 nsec, i, op, n, lba, *ver;
+	u8 *buf, *want;
+	int ret;
+
+	CHECK(ftl_geo_init(&geo, 16384, 32, 96, 4096) == 0, "geo");
+	sim = ftl_sim_create(16384, 32, 96, 77);
+	f = ftl_create(&geo, &ftl_sim_ops, sim, &par);
+	CHECK(f != NULL, "create");
+	mutex_lock(&f->lock);
+	CHECK(ftl_format(f) == 0, "format");
+	nsec = f->user_sectors / 2;
+	ver = calloc(nsec, sizeof(*ver));
+	buf = malloc(330 * 4096);
+	want = malloc(4096);
+	CHECK(ver && buf && want, "alloc");
+	for (op = 1; op <= 400; op++) {
+		n = 5 + rnd_below(325);
+		lba = rnd_below(nsec - n);
+		for (i = 0; i < n; i++) {
+			ver[lba + i] = op;
+			fill_v4_sector(buf + (size_t)i * 4096, 4096, lba + i, op, 2);
+		}
+		ret = ftl_write_sectors(f, lba, n, buf, true, false);
+		CHECK(ret == 0, "op %u: write %u+%u: %d, %u blocks free, reserve %u",
+		      op, lba, n, ret, f->nfree, f->reserve);
+		if (rnd_below(2)) {
+			ret = ftl_flush(f);
+			CHECK(ret == 0, "op %u: flush: %d, %u blocks free, reserve %u",
+			      op, ret, f->nfree, f->reserve);
+		}
+		if (!rnd_below(4)) {	/* a journal commit */
+			lba = rnd_below(64);
+			ver[lba] = op;
+			fill_v4_sector(buf, 4096, lba, op, 2);
+			ret = ftl_write_sectors(f, lba, 1, buf, false, true);
+			CHECK(ret == 0 && ftl_flush(f) == 0, "op %u: small write: %d", op, ret);
+		}
+	}
+	for (i = 0; i < nsec; i++) {
+		CHECK(ftl_read_sectors(f, i, 1, buf) == 0, "read %u", i);
+		if (!ver[i])
+			continue;
+		fill_v4_sector(want, 4096, i, ver[i], 2);
+		CHECK(memcmp(buf, want, 4096) == 0, "sector %u is not what op %u wrote", i, ver[i]);
+	}
+	CHECK(sim->violations == 0, "%llu violations", (unsigned long long)sim->violations);
+	CHECK(sim->nerase > 96, "went round the flash only %llu/96 times", (unsigned long long)sim->nerase);
+	mutex_unlock(&f->lock);
+	ftl_destroy(f);
+	ftl_sim_destroy(sim);
+	free(ver);
+	free(buf);
+	free(want);
+	return 0;
+}
+
 static const struct tdef tests[] = {
 	{ "basic", t_basic },
 	{ "coalesce", t_coalesce },
@@ -3291,6 +3377,7 @@ static const struct tdef tests[] = {
 	{ "v6_duckdb_all", t_v6_duckdb_all },
 	{ "v6_crash_sweep", t_v6_crash_sweep },
 	{ "v6_cstream_batch", t_v6_cstream_batch },
+	{ "v6_batch_space", t_v6_batch_space },
 };
 
 int main(int argc, char **argv)

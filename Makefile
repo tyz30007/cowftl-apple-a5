@@ -40,7 +40,7 @@ KDIR   ?= /lib/modules/$(shell uname -r)/build
 ARMKDIR ?= $(HOME)/ipad-mini1/stage4/real-slim
 IMAGE  ?= cascadia-build
 
-.PHONY: all test test-arm fsbench-arm bench kmod kmod-arm vmtest callgraph mutate test-harness mtd-utils clean
+.PHONY: all test test-arm fsbench-arm bench fuzz kmod kmod-arm vmtest callgraph mutate test-harness mtd-utils clean
 
 all: $(BUILD)/ftl_test
 
@@ -50,6 +50,14 @@ $(BUILD)/ftl_test: $(CORE) $(SIM) $(USER) $(HDRS)
 
 test: $(BUILD)/ftl_test
 	$(BUILD)/ftl_test $(TESTS)
+
+# long batched writes on a volume that goes round its flash: SEED OPS [...]
+fuzz: $(BUILD)/fuzz_batch
+	for i in 1 2 3; do $(BUILD)/fuzz_batch $$i 3000 || exit 1; done
+
+$(BUILD)/fuzz_batch: $(CORE) $(SIM) user/kcompat.c tests/fuzz_batch.c $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) -std=gnu11 -O2 -g $(WARN) -I. -o $@ $(CORE) $(SIM) user/kcompat.c tests/fuzz_batch.c
 
 # 32-bit ARMv7-A, hard float, the iPad's userland ABI. -mno-unaligned-access
 # makes the compiler emit only aligned accesses, so any wide load from a byte

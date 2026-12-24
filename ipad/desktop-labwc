@@ -29,21 +29,6 @@ if ! pidof seatd >/dev/null; then
     seatd -g seat >/tmp/seatd.log 2>&1 &
     n=0; while [ ! -S /run/seatd.sock ] && [ $n -lt 100 ]; do sleep 0.02; n=$((n + 1)); done
 fi
-# If cowftl-boot is finishing hotlibs mount, wait up to 1s so labwc loads
-# libgallium-26.1.8.so off twin-bus cowftl and gets persistent Mesa shader cache.
-if [ -x /usr/local/sbin/cowftl-boot ] && [ ! -e /etc/cascadia/cowftl.off ] &&
-   ! grep -q " /mnt/cowftl " /proc/mounts 2>/dev/null; then
-    n=0
-    while ! grep -q " /mnt/cowftl " /proc/mounts 2>/dev/null && [ $n -lt 20 ]; do
-        sleep 0.05
-        n=$((n + 1))
-    done
-fi
-if grep -q " /mnt/cowftl " /proc/mounts 2>/dev/null; then
-    mkdir -p /mnt/cowftl/mesa-cache
-    export MESA_SHADER_CACHE_DIR=/mnt/cowftl/mesa-cache
-    export MESA_SHADER_CACHE_MAX_SIZE=16M
-fi
 export LIBSEAT_BACKEND=seatd
 export NO_AT_BRIDGE=1
 [ -f /etc/xdg/labwc/sgx-env.sh ] && . /etc/xdg/labwc/sgx-env.sh

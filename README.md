@@ -29,7 +29,6 @@ The repository also carries the companion kernel patches and the runtime tuning 
   - the `cowftl-boot` hook;
   - `ondemand` governor tuning (`io_is_busy=1`) and zram/VM sysctls;
   - `fq` + BBR networking;
-  - a persistent Mesa SGX543 shader cache on `/mnt/cowftl/mesa-cache`;
   - `p105-prefetchd`, which pre-warms the page cache for common apps;
   - `p105-oomguard`.
 
@@ -96,11 +95,14 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 
 - **Format v6, experimental.** cowftl mounts v2–v6 volumes. It rewrites the superblock as v6 at the first commit, after which older modules refuse the volume.
 - **Testing.**
-  - `make test` runs 46 host tests, with 0 failures (21.0 M checks, ASan + UBSan, about 10 minutes).
+  - `make test` runs 47 host tests, with 0 failures (ASan + UBSan, about 10 minutes), including `v6_batch_space` and `make fuzz` (`tests/fuzz_batch.c`).
   - The tests include crash sweeps that cut power at every NAND operation of the v2/v3 workloads (1,488–2,924 cut points), plus shorter sweeps for the v4–v6 features (48, 51 and 65 cut points).
   - Real power cuts on the iPad were run on formats v1 and v2 only. v3 had 20 power cuts under ext4 in KVM.
   - **v4–v6 have had no real or KVM power-cut testing.**
   - The lock-free read path (`mvcc`) and the parallel `morsel` jobs exist only in the kernel module and have no concurrency test.
+- **Lost-writes bug in early v6 (fixed 23 Dec 2026).**
+  - Earlier v6 commits could fail batched raw-data writes with `ENOSPC` once every flash block had been written (because `ftl_user_space_sid()` checked for 1 page free instead of the full 4-page batch), and `ftl_blk.c` unconditionally wrote `BLK_STS_OK` into `bio->bi_status` on chained split bios, silently hiding those write errors until ext4 went read-only.
+  - Fixed in `ftl_io.c` (reserve space for the full staged batch) and `ftl_blk.c` (`cowftl_end_bio()` never overwrites an existing error status). Verified with `v6_batch_space`, the `batch-no-room` mutant, `make fuzz`, and multi-writer ext4 runs in KVM (`tests/vm-writers.sh`: 1,733 and 1,457 files, 0 wrong; the unfixed code lost writes and forced ext4 read-only). Sustained write bursts have been tested in KVM only, not on live iPad NAND.
 - **Checksums.**
   - With `fast_cksum=1` (the default), log pages and compressed pages carry a 2-word additive checksum instead of CRC32.
   - Uncompressed data pages carry no checksum.
@@ -108,7 +110,7 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 - **Patches.**
   - Regenerated on 22 Dec 2026 with `git format-patch` from three commits on the author's Project-Cascadia branch `orchard-improvements`. They apply, in order, to its base `6acb8be`. That base isn't published yet, so on upstream Cascadia they still need rebasing.
   - Patch 0003 no longer remounts the UBIFS root with `no_chk_data_crc`. The NAND's ECC doesn't cover bus-capture errors, so the UBIFS data CRC is the check that catches them.
-  - **The kernel the author's iPad runs now (21 Dec build) contains none of the three patches.** The 21 Dec rebuild used older copies of those files. Patches 0001 and 0002 were measured on the 19–20 Dec kernels (the batched-I/O figures above), and that kernel had them. With the current kernel, cowftl uses page-at-a-time I/O.
+  - The author's iPad runs patches 0001 and 0002 since kernel `#57` (22 Dec 2026; currently `#63`), so cowftl uses batched twin-bus NAND I/O. `ipad/desktop-labwc` no longer waits for `/mnt/cowftl` or exports `MESA_SHADER_CACHE_DIR` (the deployed Mesa is built with `-Dshader-cache=disabled`).
 - **Power-off.** PID 1 on the iPad (`/sbin/p105-stage2`) remounts only `/` read-only before it powers off. `ipad/cowftl-guard`, which `cowftl-boot` starts, unmounts the cowftl mounts and runs `rmmod cowftl` inside PID 1's 2-second window, and logs to `/var/log/cowftl-guard.log`. Without it, every power-off left ext4 needing journal recovery and cowftl replaying its log. Verified on 22 Dec: done in 250 ms, and at the next boot there was no ext4 recovery and 0 log entries replayed. Its on-device test is `tests/guard_test.sh`.
 - **Hot-library bind mounts (deprecated).** If `/mnt/cowftl/hotlibs/manifest.txt` exists, `ipad/cowftl-boot` bind-mounts copies of the four largest desktop libraries from cowftl over `/usr/lib`. Don't create that manifest, for two reasons:
   - `rename()` onto a bind-mounted file fails with `EBUSY`, so `apk` can't upgrade those packages while the copies are mounted;
@@ -130,7 +132,7 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 ├── ipad/
 │   ├── cowftl-boot           # Attaches cowftl, mounts /dev/cowftl0, binds /home/browser and prefetch state
 │   ├── cowftl-guard          # Unmounts + detaches cowftl at power-off (started by cowftl-boot)
-│   ├── desktop-labwc         # Wayland launcher + persistent Mesa shader cache
+│   ├── desktop-labwc         # Wayland launcher (starts without waiting for cowftl)
 │   ├── sysctl.conf           # VM/zram + fq/BBR TCP tuning
 │   └── install-ipad.sh       # Installs the module, cowftl-boot and cowftl-guard
 ├── tools/                    # p105-prefetchd, p105-oomguard, badwolf-wrapper, p105-clock

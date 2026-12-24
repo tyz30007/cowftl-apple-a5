@@ -23,7 +23,7 @@ TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
          "stale_log_page", "torn_contents", "bad_blocks", "wedged_erase", "format_guards", "bad_persist", "gc_fill", "crash_sweep_small", "crash_long_spp1",
          "extents", "wear_busy", "crash_sweep_wl", "wear_range", "wear_idle_stream",
          "ec_after_crash", "ec_anchor", "ec_crash_long", "inline_flush", "inline_prog_fail",
-         "format_upgrade", "crash_sweep_mount"]
+         "format_upgrade", "crash_sweep_mount", "v6_batch_space"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -178,6 +178,10 @@ MUTATIONS = {
         "\tprepare_anchor(ftl);\n\tret = write_ec_pages(ftl, seq);",
         "\tif (0)\n\t\tprepare_anchor(ftl);\n\tret = write_ec_pages(ftl, seq);",
         "the anchor erase of a commit misses that commit's EC table"),
+    "batch-no-room": ("ftl_io.c",
+        "s->next_page + npages <= ftl->geo.ppb - 1)\n\t\treturn 0;\n\treturn ftl_ensure_free(ftl);",
+        "s->next_page < ftl->geo.ppb - 1 && npages)\n\t\treturn 0;\n\treturn ftl_ensure_free(ftl);",
+        "a batch of pages that crosses the end of its block fails with ENOSPC"),
 }
 
 

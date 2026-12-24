@@ -1174,6 +1174,19 @@ static int cowftl_read_bios_mvcc(struct cowftl_dev *dev, struct bio **bios,
  * write bios request REQ_PREFLUSH/REQ_FUA, stage all of their data first and
  * run a single ftl_flush() before completing the group.
  */
+/*
+ * The block layer splits a large bio and chains the parts to the rest of it,
+ * and a part that failed leaves its error in the rest's bi_status.  So never
+ * store a success there: it would hide the error, and fsync would report data
+ * as written that is not.
+ */
+static void cowftl_end_bio(struct bio *bio, blk_status_t sts)
+{
+	if (sts)
+		bio->bi_status = sts;
+	bio_endio(bio);
+}
+
 static void cowftl_io_work(struct work_struct *work)
 {
 	struct cowftl_dev *dev = container_of(work, struct cowftl_dev, io_work);
@@ -1214,8 +1227,7 @@ static void cowftl_io_work(struct work_struct *work)
 				mutex_unlock(&dev->ftl->lock);
 				fsts = errno_to_blk_status(fret);
 				while ((fb = bio_list_pop(&pending_flush)) != NULL) {
-					fb->bi_status = fsts;
-					bio_endio(fb);
+					cowftl_end_bio(fb, fsts);
 				}
 			}
 
@@ -1262,8 +1274,7 @@ static void cowftl_io_work(struct work_struct *work)
 						if (!rret) {
 							atomic64_inc(&dev->mvcc_fast_reads);
 							for (bi = 0; bi < nb; bi++) {
-								rbios[bi]->bi_status = BLK_STS_OK;
-								bio_endio(rbios[bi]);
+								cowftl_end_bio(rbios[bi], BLK_STS_OK);
 							}
 							cond_resched();
 							continue;
@@ -1277,10 +1288,8 @@ static void cowftl_io_work(struct work_struct *work)
 				dev->last_io = jiffies;
 				mutex_unlock(&dev->ftl->lock);
 				rsts = errno_to_blk_status(rret);
-				for (bi = 0; bi < nb; bi++) {
-					rbios[bi]->bi_status = rsts;
-					bio_endio(rbios[bi]);
-				}
+				for (bi = 0; bi < nb; bi++)
+					cowftl_end_bio(rbios[bi], rsts);
 				cond_resched();
 				continue;
 			}
@@ -1339,10 +1348,8 @@ static void cowftl_io_work(struct work_struct *work)
 					dev->last_io = jiffies;
 					mutex_unlock(&dev->ftl->lock);
 					wsts = errno_to_blk_status(wret);
-					for (bi = 0; bi < nb; bi++) {
-						wbios[bi]->bi_status = wsts;
-						bio_endio(wbios[bi]);
-					}
+					for (bi = 0; bi < nb; bi++)
+						cowftl_end_bio(wbios[bi], wsts);
 					cond_resched();
 					continue;
 				}
@@ -1353,16 +1360,15 @@ static void cowftl_io_work(struct work_struct *work)
 				blk_status_t sts = cowftl_do_bio(dev, bio, true);
 
 				mutex_unlock(&dev->ftl->lock);
-				if (sts) {
-					bio->bi_status = sts;
-					bio_endio(bio);
-				} else {
+				if (sts)
+					cowftl_end_bio(bio, sts);
+				else
 					bio_list_add(&pending_flush, bio);
-				}
 			} else {
-				bio->bi_status = cowftl_do_bio(dev, bio, false);
+				blk_status_t sts = cowftl_do_bio(dev, bio, false);
+
 				mutex_unlock(&dev->ftl->lock);
-				bio_endio(bio);
+				cowftl_end_bio(bio, sts);
 			}
 			cond_resched();
 		}
@@ -1379,8 +1385,7 @@ static void cowftl_io_work(struct work_struct *work)
 			mutex_unlock(&dev->ftl->lock);
 			fsts = errno_to_blk_status(fret);
 			while ((fb = bio_list_pop(&pending_flush)) != NULL) {
-				fb->bi_status = fsts;
-				bio_endio(fb);
+				cowftl_end_bio(fb, fsts);
 			}
 		}
 	}

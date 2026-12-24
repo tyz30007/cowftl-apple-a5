@@ -1329,11 +1329,17 @@ int ftl_cstream_add_raw(struct ftl *ftl, int csid, u32 lba, const u8 *cdata,
 
 /* ---- block-layer facing entry points (ftl->lock held) --------------------- */
 
+/*
+ * Before the pages staged in @sid (and the sector about to join them) are
+ * programmed: room for a new block, unless all of them fit into the open one.
+ */
 static int ftl_user_space_sid(struct ftl *ftl, int sid)
 {
 	const struct ftl_stream *s = &ftl->st[sid];
+	u32 npages = min_t(u32, DIV_ROUND_UP(s->nslots + 1, ftl->geo.spp),
+			   s->cap_pages);
 
-	if (s->blk != FTL_BLK_NONE && s->next_page < ftl->geo.ppb - 1)
+	if (s->blk != FTL_BLK_NONE && s->next_page + npages <= ftl->geo.ppb - 1)
 		return 0;
 	return ftl_ensure_free(ftl);
 }
