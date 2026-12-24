@@ -3553,6 +3553,38 @@ static int t_nested_commit_pre_evac(void)
 	return nc_all(nc_pre_evac, ARRAY_SIZE(nc_pre_evac));
 }
 
+/*
+ * Power off at every program and erase of those operations. The torn one lands
+ * not at all, in part or whole, by turns; FTL_ALL_TEARS=1 tries all three each time.
+ */
+static int nc_cuts(const struct nc_case *c, u32 n)
+{
+	bool all = getenv("FTL_ALL_TEARS");
+	u32 i, cut, nops, runs;
+	int tear;
+
+	for (i = 0; i < n; i++) {
+		CHECK(nc_run(&c[i], -1, -1, &nops) == 0, "%s", c[i].name);
+		for (cut = 0, runs = 0; cut < nops; cut++)
+			for (tear = 0; tear < 3; tear++) {
+				if (!all && tear != (int)(cut % 3))
+					continue;
+				CHECK(nc_run(&c[i], cut, tear, NULL) == 0,
+				      "%s: cut %u/%u, tear %d", c[i].name, cut, nops, tear);
+				runs++;
+			}
+		fprintf(stderr, "  %s: %u cut points, %u cuts\n", c[i].name, nops, runs);
+	}
+	return 0;
+}
+
+static int t_nested_commit_cuts(void)
+{
+	return nc_cuts(nc_gc, ARRAY_SIZE(nc_gc)) ||
+	       nc_cuts(nc_flush, ARRAY_SIZE(nc_flush)) ||
+	       nc_cuts(nc_pre_evac, ARRAY_SIZE(nc_pre_evac)) ? -1 : 0;
+}
+
 static const struct tdef tests[] = {
 	{ "basic", t_basic },
 	{ "coalesce", t_coalesce },
@@ -3604,6 +3636,7 @@ static const struct tdef tests[] = {
 	{ "nested_commit_gc", t_nested_commit_gc },
 	{ "nested_commit_flush", t_nested_commit_flush },
 	{ "nested_commit_pre_evac", t_nested_commit_pre_evac },
+	{ "nested_commit_cuts", t_nested_commit_cuts },
 };
 
 int main(int argc, char **argv)

@@ -23,7 +23,8 @@ TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
          "stale_log_page", "torn_contents", "bad_blocks", "wedged_erase", "format_guards", "bad_persist", "gc_fill", "crash_sweep_small", "crash_long_spp1",
          "extents", "wear_busy", "crash_sweep_wl", "wear_range", "wear_idle_stream",
          "ec_after_crash", "ec_anchor", "ec_crash_long", "inline_flush", "inline_prog_fail",
-         "format_upgrade", "crash_sweep_mount", "v6_batch_space"]
+         "format_upgrade", "crash_sweep_mount", "v6_batch_space",
+         "nested_commit_gc", "nested_commit_flush", "nested_commit_pre_evac"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -182,6 +183,31 @@ MUTATIONS = {
         "s->next_page + npages <= ftl->geo.ppb - 1)\n\t\treturn 0;\n\treturn ftl_ensure_free(ftl);",
         "s->next_page < ftl->geo.ppb - 1 && npages)\n\t\treturn 0;\n\treturn ftl_ensure_free(ftl);",
         "a batch of pages that crosses the end of its block fails with ENOSPC"),
+    "gc-shares-page-buffer": ("ftl_meta.c",
+        "\tftl->gc_pg = ftl_dma_alloc(geo->page_size);",
+        "\tftl->gc_pg = ftl->pg_b;",
+        "GC goes on copying from a page that the commit inside it has overwritten",
+        ("ftl_meta.c", "\tftl_dma_free(ftl->gc_pg);\n", "")),
+    "flush-stale-slot-count": ("ftl_io.c",
+        "\t\tfull_slots = (s->nslots / g->spp) * g->spp;\n\t\tret = stream_program_chunk",
+        "\t\tret = stream_program_chunk",
+        "a flush programs staged slots that a commit inside its GC has written and emptied"),
+    # each half of the pre-evacuation fix alone: the entry, then the sector copy
+    "pre-evac-stale-entry": ("ftl_io.c",
+        "\t\t\tif (ftl->stats.commits != commits)\n\t\t\t\tbreak;\t/* it moved everything; @e is gone */\n"
+        "\t\t}\n\t\tif (!ic_read(ftl, e->ppa, ftl->comp_tmp))\n\t\t\tcontinue;\n",
+        "\t\t}\n",
+        "pre-evacuation goes on with a memdelta entry from before a commit",
+        ("ftl_io.c", "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n\t\t\tu64 commits = ftl->stats.commits;\n",
+         "\t\tif (!ic_read(ftl, e->ppa, ftl->comp_tmp))\n\t\t\tcontinue;\n"
+         "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n")),
+    "pre-evac-sector-before-gc": ("ftl_io.c",
+        "\t\t}\n\t\tif (!ic_read(ftl, e->ppa, ftl->comp_tmp))\n\t\t\tcontinue;\n",
+        "\t\t}\n",
+        "GC decompresses into the buffer that holds the sector to move",
+        ("ftl_io.c", "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n\t\t\tu64 commits = ftl->stats.commits;\n",
+         "\t\tif (!ic_read(ftl, e->ppa, ftl->comp_tmp))\n\t\t\tcontinue;\n"
+         "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n\t\t\tu64 commits = ftl->stats.commits;\n")),
 }
 
 

@@ -52,8 +52,10 @@ test: $(BUILD)/ftl_test
 	$(BUILD)/ftl_test $(TESTS)
 
 # long batched writes on a volume that goes round its flash: SEED OPS [...]
+# (3 and 42 at 70% live: a commit inside GC, see "Commits inside GC" in the README)
 fuzz: $(BUILD)/fuzz_batch
 	for i in 1 2 3; do $(BUILD)/fuzz_batch $$i 3000 || exit 1; done
+	for i in 3 42; do $(BUILD)/fuzz_batch $$i 3000 128 128 4 70 || exit 1; done
 
 $(BUILD)/fuzz_batch: $(CORE) $(SIM) user/kcompat.c tests/fuzz_batch.c $(HDRS)
 	@mkdir -p $(BUILD)
