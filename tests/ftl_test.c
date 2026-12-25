@@ -2769,6 +2769,78 @@ static int t_v6_duckdb_all(void)
 	return 0;
 }
 
+/*
+ * A compressed sector is in a packed data page or, if it was synced not long
+ * ago, in a log page, which is laid out differently.  A read of several sectors
+ * that begins in a data page must not take a log page for another one.
+ */
+static int t_batch_read_log(void)
+{
+	struct ftl_geo geo;
+	struct ftl_params par = {
+		.memdelta_max = 1024, .log_max_blocks = 4, .write_batch = 4,
+		.inline_defer = true, .compress = true, .comp_inline = true,
+		.ext_log = true, .hotcold = true, .dualbus = true,
+		.cbw_gc = true, .zero_elide = true, .fast_cksum = true,
+		.varint_leaves = true, .inc_gc = true, .cascade_codec = true,
+		.cdata_cache = true,
+	};
+	static const u32 hot[] = { 5, 9, 10, 31 };
+	static u8 model[64 * 4096], got[64 * 4096];
+	struct ftl_sim *sim;
+	struct ftl *f;
+	u32 i, n, round;
+
+	CHECK(ftl_geo_init(&geo, 16384, 32, 48, 4096) == 0, "geo");
+	sim = ftl_sim_create(16384, 32, 48, 77);
+	f = ftl_create(&geo, &ftl_sim_ops, sim, &par);
+	CHECK(sim && f, "create");
+	mutex_lock(&f->lock);
+	CHECK(ftl_format(f) == 0, "format");
+	for (i = 0; i < 64; i++)
+		fill_v6_sector(model + i * 4096, 4096, i, 1, i % 3);
+	CHECK(ftl_write_sectors(f, 0, 64, model, true, false) == 0, "bulk");
+	CHECK(ftl_flush(f) == 0, "flush");
+	for (i = 0; i < ARRAY_SIZE(hot); i++) {
+		fill_v6_sector(model + hot[i] * 4096, 4096, hot[i], 2, i % 3);
+		CHECK(ftl_write_sectors(f, hot[i], 1, model + hot[i] * 4096,
+					false, true) == 0, "small %u", hot[i]);
+	}
+	CHECK(ftl_flush(f) == 0, "flush");
+
+	for (round = 0; round < 2; round++) {	/* again after a power cut */
+		for (i = 0; !round && i < 64; i++) {	/* (mounting empties the log) */
+			u32 ppa = FTL_PPA_NONE, st;
+			bool is_hot = i == 5 || i == 9 || i == 10 || i == 31;
+
+			CHECK(ftl_map_lookup(f, i, &ppa) == 0 && ppa != FTL_PPA_NONE, "map %u", i);
+			st = f->bi[ftl_ppa_blk(f, ppa)].state;
+			CHECK(ftl_ppa_is_comp(ppa) && (st == FTL_BS_LOG) == is_hot,
+			      "sector %u: ppa %x in state %u: not the case to test", i, ppa, st);
+		}
+		for (i = 0; i < 64; i++)
+			for (n = 1; n <= 64 - i; n++) {
+				int ret = ftl_read_sectors(f, i, n, got);
+
+				CHECK(ret == 0, "round %u: read %u+%u: %d", round, i, n, ret);
+				CHECK(!memcmp(got, model + i * 4096, (size_t)n * 4096),
+				      "round %u: %u+%u differs", round, i, n);
+			}
+		if (!round) {
+			mutex_unlock(&f->lock);
+			ftl_destroy(f);
+			f = ftl_create(&geo, &ftl_sim_ops, sim, &par);
+			CHECK(f != NULL, "recreate");
+			mutex_lock(&f->lock);
+			CHECK(ftl_mount(f) == 0, "mount");
+		}
+	}
+	mutex_unlock(&f->lock);
+	ftl_destroy(f);
+	ftl_sim_destroy(sim);
+	return 0;
+}
+
 static int t_v6_crash_sweep(void)
 {
 	struct ftl_geo geo;
@@ -3920,6 +3992,7 @@ static const struct tdef tests[] = {
 	{ "v5_sqlite_all", t_v5_sqlite_all },
 	{ "v5_crash_sweep", t_v5_crash_sweep },
 	{ "v6_duckdb_all", t_v6_duckdb_all },
+	{ "batch_read_log", t_batch_read_log },
 	{ "v6_crash_sweep", t_v6_crash_sweep },
 	{ "v6_cstream_batch", t_v6_cstream_batch },
 	{ "v6_batch_space", t_v6_batch_space },

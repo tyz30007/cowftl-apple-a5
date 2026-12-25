@@ -1680,6 +1680,19 @@ static int emit_comp_slot_to_sink(struct ftl *ftl, const u8 *cpg, u32 slot,
 	return sink->copy_out(sink->ctx, ftl->comp_tmp, ftl->geo.sec_size, false);
 }
 
+/*
+ * Can @lba be read in one batch with compressed sectors before it?  Only from a
+ * packed data page: the log keeps compressed sectors too, laid out differently.
+ */
+static bool in_cdata_page(const struct ftl *ftl, u32 lba)
+{
+	u32 ppa = ftl->l2p[lba];
+
+	return ppa != FTL_PPA_NONE && ftl_ppa_is_comp(ppa) &&
+	       ftl->bi[ftl_ppa_blk(ftl, ppa)].state != FTL_BS_LOG &&
+	       !user_streams_have(ftl, lba);
+}
+
 int ftl_read_sectors_sink(struct ftl *ftl, u32 lba, u32 n,
 			  const struct ftl_read_sink *sink)
 {
@@ -1830,13 +1843,11 @@ int ftl_read_sectors_sink(struct ftl *ftl, u32 lba, u32 n,
 
 				pg_vec[0] = pg0;
 				while (k < n) {
-					u32 np = ftl->l2p[lba + k];
 					u32 npg;
 
-					if (np == FTL_PPA_NONE || !ftl_ppa_is_comp(np) ||
-					    user_streams_have(ftl, lba + k))
+					if (!in_cdata_page(ftl, lba + k))
 						break;
-					npg = ftl_ppa_page(ftl, np);
+					npg = ftl_ppa_page(ftl, ftl->l2p[lba + k]);
 					if (use_vec) {
 						if (npg != pg_vec[npgs - 1]) {
 							u32 m, found = npgs;
@@ -1891,15 +1902,12 @@ int ftl_read_sectors_sink(struct ftl *ftl, u32 lba, u32 n,
 						npgs = ftl->rbuf_pages;
 						k = 0;
 						while (k < n) {
-							u32 np = ftl->l2p[lba + k];
 							u32 npg, m;
 							bool in_vec = false;
 
-							if (np == FTL_PPA_NONE ||
-							    !ftl_ppa_is_comp(np) ||
-							    user_streams_have(ftl, lba + k))
+							if (!in_cdata_page(ftl, lba + k))
 								break;
-							npg = ftl_ppa_page(ftl, np);
+							npg = ftl_ppa_page(ftl, ftl->l2p[lba + k]);
 							for (m = 0; m < npgs; m++) {
 								if (pg_vec[m] == npg) {
 									in_vec = true;

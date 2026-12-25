@@ -25,7 +25,7 @@ TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
          "ec_after_crash", "ec_anchor", "ec_crash_long", "inline_flush", "inline_prog_fail",
          "format_upgrade", "crash_sweep_mount", "v6_batch_space",
          "nested_commit_gc", "nested_commit_flush", "nested_commit_pre_evac",
-         "log_fail"]
+         "log_fail", "batch_read_log"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -209,6 +209,10 @@ MUTATIONS = {
         ("ftl_io.c", "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n\t\t\tu64 commits = ftl->stats.commits;\n",
          "\t\tif (!ic_read(ftl, e->ppa, ftl->comp_tmp))\n\t\t\tcontinue;\n"
          "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n\t\t\tu64 commits = ftl->stats.commits;\n")),
+    "batch-read-log": ("ftl_io.c",
+        "\t       ftl->bi[ftl_ppa_blk(ftl, ppa)].state != FTL_BS_LOG &&\n\t       !user_streams_have(ftl, lba);",
+        "\t       !user_streams_have(ftl, lba);",
+        "a long read takes a log page for a packed data page: I/O error for good data"),
     # a log page that fails inside a batch: one mutation for each place that has to know
     "log-fail-in-batch": ("ftl_io.c",
         "\tret = ftl_log_make_room(ftl, count);\n\tif (ret)\n\t\treturn ret;\n"

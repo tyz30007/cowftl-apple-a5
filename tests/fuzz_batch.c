@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * fuzz_batch.c - long sequential writes of data that does not compress, as a
- * file system sends them, with small synchronous writes, trims, flushes and
- * background work between them, on a volume that goes round its flash many
+ * fuzz_batch.c - long sequential writes, as a file system sends them, of data
+ * that compresses and data that does not, with small synchronous writes, trims,
+ * flushes and background work between them, on a volume that goes round its flash many
  * times.  Every write must succeed (the live data stays under LIVE percent of
  * the volume) and every sector must read back as last written.  With GO_ON=1 in
  * the environment it carries on after a write that failed: then only the sectors
@@ -34,14 +34,19 @@ static u32 rnd(u32 n)
 static void fill(u8 *b, u32 lba, u32 v)
 {
 	u64 x = ((u64)lba << 32 | v) * 0x9e3779b97f4a7c15ULL + 1;
-	u32 i;
+	u32 len = SEC, i;
 
-	for (i = 0; i < SEC; i += 8) {
+	/* two files of three compress, their sectors to different sizes */
+	if ((v >> 7) % 3)
+		len = 8 + v * 40 % 2560;
+	for (i = 0; i < len; i += 8) {
 		x ^= x << 13;
 		x ^= x >> 7;
 		x ^= x << 17;
 		memcpy(b + i, &x, 8);
 	}
+	for (x = v; i < SEC; i += 8)
+		memcpy(b + i, &x, 8);
 	memcpy(b, &lba, 4);
 	memcpy(b + 4, &v, 4);
 }
