@@ -34,11 +34,12 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
    - Host unit tests: `make test`. It takes about 20 minutes under ASan + UBSan.
    - On the device: `cat /sys/kernel/debug/cowftl/check` must report `tree ok (0), <N> keys; counts ok (0)`. That covers the tree and the block counts, **not the data**: it reported `ok` on volumes with wrong data. Only reading data back and comparing it shows that.
    - After a change to GC, commit, the log or the write streams, also run `make fuzz`, and `GUEST=vm-syncwrites.sh tests/vmtest.sh 40` once as it is, once with `KAPPEND="KOPTS=memdelta_max=4160"` and once with `KAPPEND="FILL=80 LOGFAIL=1"`. ext4 rounds alone hardly ever reach a commit inside GC.
+   - After a change to the read path, run `make fuzz`, and read the volume with direct I/O in long pieces. The page cache hides a failed long read by retrying it sector by sector.
    - A test counts only once it has failed on the broken code. Run the same test, with the same seed, on the module before the fix.
 4. **On-flash format and recovery changes need crash evidence:**
    - Any change to the format or to replay/commit/GC needs a host crash sweep that cuts power at **every** NAND operation of its workload (see `crash_sweep_small`), plus mutants in `tests/mutate.py` that the tests catch.
-   - Run real power-cut rounds (`tests/ipad-powerloss.sh`, `pl_drive.py`) before the volume holds anything that can't be replaced.
-   - Status: format v4–v6 have had sweeps of their features and power cuts in KVM (README, Testing), but no real power cuts.
+   - Run real power-cut rounds before the volume holds anything that can't be replaced: `tests/cut_drive.py`, which needs a hand only for the cut. Rehearse them first with `GUEST=vm-cuts.sh tests/vmtest.sh 10`, on a new volume and on a dump of the iPad's (`KAPPEND="IMG=..."`). `tests/ipad-powerloss.sh` with `pl_drive.py` is the older way, for rounds of a set length.
+   - Status: format v4–v6 have had sweeps of their features and power cuts in KVM. v6 has had five real power cuts (README, Testing), v3–v5 none.
 5. **Don't reintroduce hot-library bind mounts.** Bind-mounting copies of `/usr/lib` libraries from cowftl was tried and retired, for two reasons:
    - `rename()` onto a bind-mounted file fails with `EBUSY`, and copying onto a read-only bind fails with `EROFS`, so `apk upgrade` of those packages breaks;
    - cold launches were no faster (see README).

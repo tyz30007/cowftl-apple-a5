@@ -95,13 +95,24 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 
 - **Format v6, experimental.** cowftl mounts v2–v6 volumes. It rewrites the superblock as v6 at the first commit, after which older modules refuse the volume.
 - **Testing.**
-  - `make test` runs 54 host tests, with 0 failures (ASan + UBSan, about 20 minutes). `make fuzz` (`tests/fuzz_batch.c`) adds random loads of batched writes.
+  - `make test` runs 55 host tests, with 0 failures (ASan + UBSan, about 20 minutes). `make fuzz` (`tests/fuzz_batch.c`) adds random loads of batched writes.
   - The tests include crash sweeps that cut power at every NAND operation of a workload: the v2/v3 workloads (1,488–2,924 cut points), the v4–v6 features (48, 51 and 65), commits that fall due inside GC (473), and batches in which a log page fails (255).
-  - Power cuts in KVM with v6 (25 Dec 2026): 12 rounds under ext4 (`tests/vm-powerloss.sh`, 8,588 synced files) and 70 rounds of small synced writes to a nearly full volume (`tests/vm-syncwrites.sh`; in 20 of them a log page failed). Nothing that had been synced was lost.
-  - **Real power cuts on the iPad were run on formats v1 and v2 only. v3–v6 have had none.**
+  - Power cuts in KVM with v6 (25 Dec 2026): 12 rounds under ext4 (`tests/vm-powerloss.sh`, 8,588 synced files) and 70 rounds of small synced writes to a nearly full volume (`tests/vm-syncwrites.sh`; in 20 of them a log page failed), and 51 rounds with the scripts of the real cuts (`tests/vm-cuts.sh`). Nothing that had been synced was lost.
+  - **Real power cuts on the iPad with v6: five (25 Dec 2026), and nothing that had been synced was lost.**
+    - `tests/cut_drive.py` (PC) and `tests/ipad-cuts.py` (iPad) keep a volume about 85% full, so that GC runs all the time, and write files and small overwrites until somebody cuts the power. The cuts came after 38 s to 9 min of writing, 111,767 synced writes in all.
+    - After each cut, about 27,000 sectors were compared with the record on the PC, `e2fsck -fn` was clean, and every sector of the volume could be read.
+    - Five cuts can't rule out a rare bug. And in KVM the same scripts catch a module whose flushes lie or whose replay forgets entries, but not the old module with the bugs of commits inside GC (below). `tests/vm-syncwrites.sh` is the test for those.
+    - Formats v1 and v2 went through real cuts earlier. v3–v5 have had none.
   - GC on the iPad's own NAND (25 Dec 2026, `tests/ipad-gc.py`): 153 MB written in 49 s, 50 blocks collected, 449 sectors copied. All data was right, on the iPad and in a dump of the flash attached in KVM, and nothing else on the volume had changed (`tests/gc_diff.py`). It is one short run, not a soak test.
-  - 13 of the 46 mutations in `tests/mutate.py` do nothing any more, because v6 rewrote the code they patch. `make mutate` lists them as `STALE` and exits with an error. What they stood for (log sync on flush, GC's liveness checks, erase counts in replay) has no mutant in v6.
+  - 13 of the 47 mutations in `tests/mutate.py` do nothing any more, because v6 rewrote the code they patch. `make mutate` lists them as `STALE` and exits with an error. What they stood for (log sync on flush, GC's liveness checks, erase counts in replay) has no mutant in v6.
   - The lock-free read path (`mvcc`) and the parallel `morsel` jobs exist only in the kernel module and have no concurrency test.
+- **I/O errors when reading good data (fixed 25 Dec 2026). Update if you run an older module, and don't run `e2fsck -y` with one.**
+  - All versions up to `cbad06a` (25 Dec 2026, 18:01) have this bug. A read of several sectors that runs from older compressed data into compressed sectors synced not long ago can fail with an I/O error. The data on the flash is fine, and the new module reads it.
+  - Normal reads hide it, because the page cache retries a failed readahead one sector at a time. Direct I/O and `e2fsck` see the errors. cowftl itself logs nothing.
+  - **`e2fsck -y` turns it into real damage:** it answers a read error by writing zeroes over the block. In KVM it did that to three good blocks of ext4 metadata.
+  - The cause: a batch read collected compressed sectors without checking whether they were in a data page or in a log page, which is laid out differently (`ftl_read_sectors_sink()` in `ftl_io.c`).
+  - Reproduced on the iPad: 8 of 8 direct reads of 128 KiB failed with the old module, none with the new one.
+  - Tests: `batch_read_log` in `tests/ftl_test.c`, the mutant `batch-read-log`, and `make fuzz`. Its data never compressed before, so it could not see this.
 - **Wrong data after a commit inside GC (fixed 25 Dec 2026). Update if you run an older module.**
   - All versions published here before 25 Dec 2026 have this bug. Data that was synced long ago could read back as zeroes or as another sector's contents, without an error. No power cut is needed.
   - It takes garbage collection, which starts when `reserve + 4` blocks are free (10 on the iPad). Until a volume has been down to that for the first time, only number 4 below can hit it, and that takes a NAND program failure.
