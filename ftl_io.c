@@ -788,11 +788,17 @@ static int stream_program_chunk(struct ftl *ftl, int sid, u32 count)
 	const struct ftl_geo *g = &ftl->geo;
 	u32 npages = DIV_ROUND_UP(count, g->spp);
 	u32 pad_end = npages * g->spp;
+	u64 commits = ftl->stats.commits;
 	u32 i, page;
 	int ret;
 
 	if (!count)
 		return 0;
+	ret = ftl_log_make_room(ftl, count);
+	if (ret)
+		return ret;
+	if (sid == FTL_ST_USER && ftl->stats.commits != commits)
+		return 0;	/* it wrote them out; callers look at what is left */
 	for (i = count; i < pad_end; i++)
 		memset(s->buf + (size_t)i * g->sec_size, 0, g->sec_size);
 
@@ -1104,6 +1110,9 @@ assign_lanes:
 			if (ret)
 				return ret;
 		}
+		ret = ftl_log_make_room(ftl, chunk_slots);
+		if (ret)
+			return ret;
 
 		for (;;) {
 			for (l = 0; l < lanes; l++) {
@@ -2291,6 +2300,7 @@ int ftl_trim(struct ftl *ftl, u32 lba, u32 n)
 			continue;
 		}
 		while (ext_len && lba < end) {
+			u64 commits = ftl->stats.commits;
 			u32 old_ppa = cur;
 
 			if (ftl_need_commit(ftl)) {
@@ -2308,7 +2318,8 @@ int ftl_trim(struct ftl *ftl, u32 lba, u32 n)
 			ext_len--;
 			if (!ext_len || lba >= end)
 				break;
-			if (user_streams_have(ftl, lba))
+			if (user_streams_have(ftl, lba) ||
+			    ftl->stats.commits != commits)
 				break;
 			{
 				struct ftl_delta *e = ftl_md_find(&ftl->md, lba);

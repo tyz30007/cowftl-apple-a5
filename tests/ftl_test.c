@@ -3585,6 +3585,296 @@ static int t_nested_commit_cuts(void)
 	       nc_cuts(nc_pre_evac, ARRAY_SIZE(nc_pre_evac)) ? -1 : 0;
 }
 
+/* ---- a log page that fails while sectors are being mapped ---------------------- */
+
+/*
+ * A commit takes the place of a log page that doesn't program. It writes out
+ * what the user stream has staged and moves what is live in the log. So it must
+ * not come between programming a batch and mapping it, and nobody may go on with
+ * a mapping from before it.
+ *
+ * Every case gives the pending log page room for @slack more entries, for each
+ * place in the batch, and makes it fail.
+ */
+#define LF_COMP_LBA	0	/* three blocks of compressed data */
+#define LF_CLOG_LBA	740	/* 20 sectors, live only in the log */
+#define LF_RAW_LBA	800	/* two blocks of raw data; what is below compresses */
+#define LF_LOG_LBA	1000	/* 20 sectors, live only in the log */
+#define LF_NEW_LBA	1100
+
+enum { LF_WRITE, LF_RUN, LF_FLUSH, LF_COMP, LF_GC, LF_GC_COMP, LF_TRIM, LF_TRIM_OLD };
+
+struct lf_case {
+	const char *name;
+	int op;
+	u32 slack, step;	/* try 0, step, .. slack */
+	bool no_ext, no_l2p;
+};
+
+static const struct lf_case lf_cases[] = {
+	{ "a batch of writes", LF_WRITE, 15, 1, false, false },
+	{ "a batch of writes, no extents", LF_WRITE, 15, 1, true, true },
+	{ "a run of writes", LF_RUN, 0, 1, false, false },
+	{ "a flush", LF_FLUSH, 11, 1, false, false },
+	{ "a batch of compressed writes", LF_COMP, 63, 7, false, false },
+	{ "a batch of compressed writes, no extents", LF_COMP, 63, 7, true, false },
+	{ "GC, raw", LF_GC, 15, 1, false, false },
+	{ "GC, compressed", LF_GC_COMP, 63, 7, false, false },
+	{ "trim", LF_TRIM, 0, 1, false, false },
+	{ "trim, no extents", LF_TRIM, 9, 1, true, false },
+	{ "trim, no L2P", LF_TRIM, 9, 1, true, true },
+	{ "trim along a tree extent", LF_TRIM_OLD, 3, 1, false, true },
+};
+
+/* The page the pending log page goes to. */
+static u32 lf_log_page(const struct ftl *f)
+{
+	return ftl_ppa_page(f, ftl_log_tail_ppa(f));
+}
+
+/* Into the user stream, whatever the contents. */
+static int op_write_hot(struct env *e, u32 lba)
+{
+	u32 ver = e->next_ver++;
+	int ret;
+
+	fill(e, lba, ver, e->wbuf);
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_write_sectors(e->ftl, lba, 1, e->wbuf, false, true);
+	mutex_unlock(&e->ftl->lock);
+	pend_add(e, lba, ver);
+	if (!ret)
+		e->ver[lba] = ver;
+	return ret;
+}
+
+static int lf_build(struct env *e, const struct lf_case *c, u32 slack)
+{
+	struct ftl_params par = {
+		.memdelta_max = 1024, .write_batch = 4, .user_sectors = 1300,
+		.inline_defer = true, .compress = true, .comp_inline = true,
+		.ext_log = !c->no_ext, .hotcold = true, .dualbus = true,
+		.cbw_gc = true, .zero_elide = true, .pre_erase = true,
+		.fast_cksum = true, .varint_leaves = true, .inc_gc = true,
+		.cascade_codec = true, .cdata_cache = true, .no_l2p = c->no_l2p,
+	};
+	struct ftl *f;
+	u32 i;
+
+	CHECK(env_init(e, 4096, 16, 64, 1024, &par, 92) == 0, "init");
+	e->comp_end = LF_RAW_LBA;
+	CHECK(do_format(e) == 0, "format");
+	f = e->ftl;
+	for (i = 0; i < 720; i++)
+		CHECK(op_write(e, LF_COMP_LBA + i) == 0, "compressed %u", i);
+	for (i = 0; i < 120; i++)
+		CHECK(op_write(e, LF_RAW_LBA + i) == 0, "raw %u", i);
+	CHECK(op_flush(e) == 0 && commit_now(e) == 0, "commit");
+	for (i = 0; i < 20; i++) {
+		CHECK(op_write_hot(e, LF_CLOG_LBA + i) == 0 && op_flush(e) == 0, "small %u", i);
+		CHECK(op_write(e, LF_LOG_LBA + i) == 0 && op_flush(e) == 0, "small raw %u", i);
+	}
+	CHECK(live_in_log(e) == 40, "%u sectors live in the log", live_in_log(e));
+
+	/* what is staged when it happens */
+	if (c->op == LF_FLUSH)
+		for (i = 0; i < 13; i++)
+			CHECK(op_write(e, LF_NEW_LBA + 2 * i) == 0, "staged %u", i);
+	if (c->op == LF_GC || c->op == LF_GC_COMP)	/* newer than what GC copies */
+		for (i = 0; i < 15; i++)
+			CHECK(op_write_hot(e, (c->op == LF_GC ? LF_RAW_LBA :
+					       LF_COMP_LBA + slack) + i) == 0, "newer %u", i);
+	if (c->op == LF_TRIM_OLD)
+		for (i = 0; i < 10; i++)
+			CHECK(op_write(e, LF_RAW_LBA + slack + 1 + i) == 0, "newer %u", i);
+
+	/* a batch must still fit into an empty page */
+	mutex_lock(&f->lock);
+	while (f->log.nent < 80)
+		CHECK(ftl_log_append(f, FTL_D_BARRIER, 0, 0, ++f->epoch) == 0, "entry");
+	mutex_unlock(&f->lock);
+	CHECK(!ftl_need_commit(f), "a commit is due already");
+	f->log.max_ent = f->log.nent + slack;
+	e->sim->fail_prog_page = lf_log_page(f);
+	return 0;
+}
+
+static int lf_op(struct env *e, const struct lf_case *c)
+{
+	struct ftl *f = e->ftl;
+	u32 i, ppa;
+	int ret = 0;
+
+	switch (c->op) {
+	case LF_WRITE:		/* ten that are live in the log, six new */
+		for (i = 0; !ret && i < 16; i++)
+			ret = op_write(e, i < 10 ? LF_LOG_LBA + 2 * i : LF_NEW_LBA + 2 * i);
+		return ret;
+	case LF_RUN:
+		for (i = 0; !ret && i < 16; i++)
+			ret = op_write(e, LF_LOG_LBA + i);
+		return ret;
+	case LF_COMP:		/* ten that are live in the log, 54 old ones */
+		for (i = 0; !ret && i < 64; i++)
+			ret = op_write(e, i < 10 ? LF_CLOG_LBA + 2 * i : LF_COMP_LBA + 2 * i);
+		return ret;
+	case LF_FLUSH:
+		return op_flush(e);
+	case LF_TRIM:
+		return op_trim(e, LF_LOG_LBA + 3, 10);
+	case LF_TRIM_OLD:
+		return op_trim(e, LF_RAW_LBA, 20);
+	default:		/* the block that holds the first old sector */
+		mutex_lock(&f->lock);
+		ret = ftl_map_lookup(f, c->op == LF_GC ? LF_RAW_LBA : LF_COMP_LBA, &ppa);
+		if (!ret)
+			ret = ftl_gc_block(f, ftl_ppa_blk(f, ppa));
+		mutex_unlock(&f->lock);
+		return ret;
+	}
+}
+
+static int lf_check(struct env *e, const struct lf_case *c, u32 slack, s64 cut, u32 *nops)
+{
+	u64 commits, fails, ops;
+	u32 i;
+	int ret;
+
+	CHECK(lf_build(e, c, slack) == 0, "%s: setup", c->name);
+	commits = e->ftl->stats.commits;
+	fails = e->ftl->stats.prog_fail;
+	ops = e->sim->ops;
+	e->sim->tear_mode = cut < 0 ? -1 : cut % 3;
+	ftl_sim_cut_after(e->sim, cut);
+	ret = lf_op(e, c);
+	if (cut < 0) {
+		CHECK(ret == 0, "%s, slack %u: %d", c->name, slack, ret);
+		CHECK(e->ftl->stats.prog_fail == fails + 1 && e->ftl->stats.commits > commits,
+		      "%s, slack %u: %llu failures, %llu commits", c->name, slack,
+		      (unsigned long long)(e->ftl->stats.prog_fail - fails),
+		      (unsigned long long)(e->ftl->stats.commits - commits));
+		CHECK(verify_all(e) == 0, "%s, slack %u: data", c->name, slack);
+		CHECK(check_structure(e) == 0, "%s, slack %u: structure", c->name, slack);
+		if (nops)
+			*nops = (u32)(e->sim->ops - ops);
+	}
+	do_crash(e);
+	ftl_sim_power_on(e->sim);
+	CHECK(do_mount(e) == 0, "%s, slack %u: mount, cut %lld", c->name, slack, (long long)cut);
+	CHECK(verify_crash(e) == 0, "%s, slack %u: data, cut %lld", c->name, slack,
+	      (long long)cut);
+	CHECK(check_structure(e) == 0, "%s, slack %u: structure, cut %lld", c->name, slack,
+	      (long long)cut);
+	/* and it goes on working */
+	for (i = 0; i < 40; i++)
+		CHECK(op_write(e, rnd_below(e->nsec)) == 0, "write");
+	CHECK(op_flush(e) == 0 && verify_all(e) == 0, "%s, slack %u: afterwards", c->name, slack);
+	return 0;
+}
+
+static int lf_run(const struct lf_case *c, u32 slack, s64 cut, u32 *nops)
+{
+	struct env e;
+	int ret = lf_check(&e, c, slack, cut, nops);
+
+	env_free(&e);
+	return ret;
+}
+
+static int t_log_fail(void)
+{
+	u32 i, slack;
+	int bad = 0;
+
+	for (i = 0; i < ARRAY_SIZE(lf_cases); i++)
+		for (slack = 0; slack <= lf_cases[i].slack; slack += lf_cases[i].step)
+			if (lf_run(&lf_cases[i], slack, -1, NULL)) {
+				bad = -1;	/* once per case, and the next one too */
+				break;
+			}
+	return bad;
+}
+
+/* The same, and the power goes at every program and erase on the way. */
+static int t_log_fail_cuts(void)
+{
+	u32 i, cut, nops, slack;
+
+	for (i = 0; i < ARRAY_SIZE(lf_cases); i++) {
+		slack = lf_cases[i].slack / 2 / lf_cases[i].step * lf_cases[i].step;
+		CHECK(lf_run(&lf_cases[i], slack, -1, &nops) == 0, "%s", lf_cases[i].name);
+		for (cut = 0; cut < nops; cut++)
+			CHECK(lf_run(&lf_cases[i], slack, cut, NULL) == 0, "%s: cut %u/%u",
+			      lf_cases[i].name, cut, nops);
+		fprintf(stderr, "  %s: %u cut points\n", lf_cases[i].name, nops);
+	}
+	return 0;
+}
+
+/* Log pages that fail at random under a random load, mostly when they fill up. */
+static int lf_random(u32 seed)
+{
+	struct ftl_params par = {
+		.memdelta_max = 2048, .write_batch = 1 + seed % 4, .user_sectors = 5000,
+		.inline_defer = seed % 5 != 0, .compress = seed % 3 != 0,
+		.comp_inline = seed % 4 != 0, .ext_log = seed % 2, .hotcold = seed % 7 < 4,
+		.dualbus = seed % 7 < 2, .zero_elide = true, .fast_cksum = seed % 2,
+		.inc_gc = seed % 3 != 1, .cascade_codec = seed % 4 != 1,
+		.no_l2p = seed % 5 == 1,
+	};
+	struct env e;
+	u32 i, hits = 0;
+
+	CHECK(env_init(&e, 4096, 32, 96, 1024, &par, seed) == 0, "init");
+	e.comp_end = 2500;
+	CHECK(do_format(&e) == 0, "format");
+	for (i = 0; i < 60000 && hits < 12; i++) {
+		struct ftl *f = e.ftl;
+		u64 fails = f->stats.prog_fail;
+		u32 k = rnd_below(1000), lba = rnd_below(e.nsec);
+		int ret;
+
+		if (f->log.nent + rnd_below(80) >= f->log.max_ent && i > 6000)
+			e.sim->fail_prog_page = lf_log_page(f);
+		if (k < 15)
+			ret = op_flush(&e);
+		else if (k < 60)
+			ret = op_trim(&e, lba, min_t(u32, 1 + rnd_below(20), e.nsec - lba));
+		else if (k < 80) {
+			mutex_lock(&f->lock);
+			ret = ftl_maintain(f, k & 1);
+			mutex_unlock(&f->lock);
+		} else
+			ret = k & 1 ? op_write(&e, lba) : op_write_hot(&e, lba);
+		CHECK(ret == 0, "seed %u, op %u (%u): %d after %u failed log pages", seed, i, k,
+		      ret, hits);
+		if (f->stats.prog_fail == fails)
+			continue;
+		hits++;
+		CHECK(verify_all(&e) == 0, "seed %u, failure %u: data", seed, hits);
+		CHECK(check_structure(&e) == 0, "seed %u, failure %u: structure", seed, hits);
+		if (hits % 4 == 0) {
+			do_crash(&e);
+			CHECK(do_mount(&e) == 0 && verify_crash(&e) == 0 &&
+			      check_structure(&e) == 0, "seed %u: after a crash", seed);
+		}
+	}
+	CHECK(hits, "seed %u: no log page failed", seed);
+	CHECK(op_flush(&e) == 0 && do_unmount(&e) == 0 && do_mount(&e) == 0 &&
+	      verify_all(&e) == 0 && check_structure(&e) == 0, "seed %u: at the end", seed);
+	env_free(&e);
+	return 0;
+}
+
+static int t_log_fail_random(void)
+{
+	u32 seed, n = getenv("FTL_LF_SEEDS") ? (u32)atoi(getenv("FTL_LF_SEEDS")) : 8;
+
+	for (seed = 1; seed <= n; seed++)
+		CHECK(lf_random(seed) == 0, "seed %u", seed);
+	return 0;
+}
+
 static const struct tdef tests[] = {
 	{ "basic", t_basic },
 	{ "coalesce", t_coalesce },
@@ -3637,6 +3927,9 @@ static const struct tdef tests[] = {
 	{ "nested_commit_flush", t_nested_commit_flush },
 	{ "nested_commit_pre_evac", t_nested_commit_pre_evac },
 	{ "nested_commit_cuts", t_nested_commit_cuts },
+	{ "log_fail", t_log_fail },
+	{ "log_fail_cuts", t_log_fail_cuts },
+	{ "log_fail_random", t_log_fail_random },
 };
 
 int main(int argc, char **argv)

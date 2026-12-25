@@ -24,7 +24,8 @@ TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
          "extents", "wear_busy", "crash_sweep_wl", "wear_range", "wear_idle_stream",
          "ec_after_crash", "ec_anchor", "ec_crash_long", "inline_flush", "inline_prog_fail",
          "format_upgrade", "crash_sweep_mount", "v6_batch_space",
-         "nested_commit_gc", "nested_commit_flush", "nested_commit_pre_evac"]
+         "nested_commit_gc", "nested_commit_flush", "nested_commit_pre_evac",
+         "log_fail"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -208,6 +209,28 @@ MUTATIONS = {
         ("ftl_io.c", "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n\t\t\tu64 commits = ftl->stats.commits;\n",
          "\t\tif (!ic_read(ftl, e->ppa, ftl->comp_tmp))\n\t\t\tcontinue;\n"
          "\t\tif (s->nslots + 1 >= s->cap_pages * g->spp) {\n\t\t\tu64 commits = ftl->stats.commits;\n")),
+    # a log page that fails inside a batch: one mutation for each place that has to know
+    "log-fail-in-batch": ("ftl_io.c",
+        "\tret = ftl_log_make_room(ftl, count);\n\tif (ret)\n\t\treturn ret;\n"
+        "\tif (sid == FTL_ST_USER && ftl->stats.commits != commits)\n\t\treturn 0;",
+        "\tif (commits > ftl->stats.commits)\n\t\treturn 0;",
+        "the commit that replaces a failed log page programs the user's batch a second time"),
+    "log-fail-in-gc-batch": ("ftl_io.c",
+        "\tret = ftl_log_make_room(ftl, count);",
+        "\tret = sid == FTL_ST_USER ? ftl_log_make_room(ftl, count) : 0;",
+        "GC maps its old copy over a newer sector that the commit has just written"),
+    "log-fail-in-compressed-batch": ("ftl_io.c",
+        "\t\tret = ftl_log_make_room(ftl, chunk_slots);\n\t\tif (ret)\n\t\t\treturn ret;\n",
+        "",
+        "the same for compressed blocks"),
+    "log-fail-stale-old": ("ftl_delta.c",
+        "\t\tif (ftl->stats.commits != commits) {\n\t\t\t/* ... and moved",
+        "\t\tif (commits > ftl->stats.commits) {\n\t\t\t/* ... and moved",
+        "a trim takes the live sector off a block that the commit has moved it away from"),
+    "log-fail-trim-extent": ("ftl_io.c",
+        "\t\t\tif (user_streams_have(ftl, lba) ||\n\t\t\t    ftl->stats.commits != commits)",
+        "\t\t\tif (user_streams_have(ftl, lba) || commits > ftl->stats.commits)",
+        "a trim goes on along a tree extent from before the commit"),
 }
 
 

@@ -767,6 +767,7 @@ int ftl_log_append(struct ftl *ftl, u8 type, u32 lba, u32 ppa, u64 epoch);
 int ftl_log_append_ext(struct ftl *ftl, u8 type, u32 lba, u32 ppa, u32 len,
 		       u64 epoch);
 int ftl_log_sync(struct ftl *ftl);
+int ftl_log_make_room(struct ftl *ftl, u32 n);
 int ftl_log_reserve_page(struct ftl *ftl, u32 *page);
 int ftl_log_open_fresh(struct ftl *ftl);
 void ftl_log_after_commit(struct ftl *ftl);

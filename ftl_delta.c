@@ -230,6 +230,8 @@ static int map_update_commit(struct ftl *ftl, struct ftl_delta *e, u32 lba,
 		return -ENOSPC;	/* callers commit before this can happen */
 
 	if (log) {
+		u64 commits = ftl->stats.commits;
+
 		epoch = ftl->epoch + 1;
 		ret = ftl_log_append(ftl, type, lba, ppa, epoch);
 		if (ret)
@@ -237,6 +239,12 @@ static int map_update_commit(struct ftl *ftl, struct ftl_delta *e, u32 lba,
 		ftl->epoch = epoch;
 		/* the append may have committed (log program failure) */
 		e = ftl_md_find(&ftl->md, lba);
+		if (ftl->stats.commits != commits) {
+			/* ... and moved the sector, if it was live in the log */
+			ret = map_old(ftl, lba, e, &old);
+			if (ret)
+				return ret;
+		}
 		if (!e && ftl->md.n >= ftl->md.max)
 			return -ENOSPC;
 	}
@@ -488,6 +496,21 @@ int ftl_log_sync(struct ftl *ftl)
 	l->comp_inline = false;
 	memset(l->buf, 0, g->page_size);
 	return 0;
+}
+
+/*
+ * Before a batch is programmed whose @n sectors get mapped one after the other:
+ * write the pending log page now if it might fill up on the way. When a log page
+ * fails, a commit takes its place, and in the middle of the mapping that would
+ * program the user stream's batch a second time (still staged, next_page not
+ * moved on) or let GC map its old copy over a newer one the commit has written.
+ * A batch always fits into an empty log page.
+ */
+int ftl_log_make_room(struct ftl *ftl, u32 n)
+{
+	if (ftl->log.nent + n + 1 <= ftl->log.max_ent)	/* + FTL_D_CKPT_REF */
+		return 0;
+	return ftl_log_sync(ftl);
 }
 
 /*
