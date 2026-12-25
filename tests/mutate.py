@@ -227,17 +227,15 @@ def main():
             d = os.path.join(base, name)
             shutil.copytree(ROOT, d, ignore=shutil.ignore_patterns(
                 ".git", "build", "*.o", "*.ko", "*.mod*", ".*.cmd"))
-            path = os.path.join(d, f)
-            src = open(path).read()
-            if src.count(old) != 1:
+            stale = False
+            for f1, old1, new1 in [(f, old, new)] + more:
+                path = os.path.join(d, f1)
+                src = open(path).read()
+                stale |= src.count(old1) != 1
+                open(path, "w").write(src.replace(old1, new1))
+            if stale:
                 results.append((name, "STALE", "mutation anchor not found once"))
                 continue
-            open(path, "w").write(src.replace(old, new))
-            for f2, old2, new2 in more:
-                p2 = os.path.join(d, f2)
-                src2 = open(p2).read()
-                assert src2.count(old2) == 1, name
-                open(p2, "w").write(src2.replace(old2, new2))
             rc, out = run(["cc", "-std=gnu11", "-O2", "-g", "-I.", "-o", "t"] + SRCS, d, 300)
             if rc:
                 results.append((name, "NOBUILD", out[-300:]))
