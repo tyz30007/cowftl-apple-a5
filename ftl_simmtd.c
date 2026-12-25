@@ -144,6 +144,32 @@ static int wedge_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops wedge_ops = { .set = wedge_set, .get = wedge_get };
 module_param_cb(fail_erase_all, &wedge_ops, NULL, 0644);
 
+/* echo N > fail_log: the next cowftl log page with N entries or more fails; 0 again when it has */
+static int fail_log_set(const char *val, const struct kernel_param *kp)
+{
+	u32 n;
+	int ret = kstrtou32(val, 0, &n);
+
+	if (ret)
+		return ret;
+	if (!sim)
+		return -ENODEV;
+	mutex_lock(&sim_lock);
+	sim->fail_log_ents = n;
+	mutex_unlock(&sim_lock);
+	return 0;
+}
+
+static int fail_log_get(char *buf, const struct kernel_param *kp)
+{
+	if (!sim)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", sim->fail_log_ents);
+}
+
+static const struct kernel_param_ops fail_log_ops = { .set = fail_log_set, .get = fail_log_get };
+module_param_cb(fail_log, &fail_log_ops, NULL, 0644);
+
 static int bad_get(char *buf, const struct kernel_param *kp)
 {
 	u32 i, n = 0;

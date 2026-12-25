@@ -42,6 +42,8 @@ struct ftl_sim {
 	u32 flip_page;		/* reads of this page: corrected (returns 1) */
 	u32 fail_prog_every;	/* every Nth program fails (0 = never) */
 	u32 fail_prog_budget;	/* ... at most this many times (0 = no limit) */
+	u32 fail_log_ents;	/* the next log page with this many entries or
+				 * more fails (0 = none); back to 0 when it has */
 	s32 tear_mode;		/* power cut on a program: -1 random, 0 nothing
 				 * written, 1 partial, 2 complete */
 	u32 tear_bytes;		/* mode 1: bytes that land (0 = random) */

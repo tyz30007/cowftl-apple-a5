@@ -128,6 +128,14 @@ static int sim_read(void *ctx, u32 page, u32 off, void *buf, u32 len)
 	return 0;
 }
 
+/* the log page that @fail_log_ents is waiting for */
+static bool full_log_page(const struct ftl_sim *sim, const u8 *buf)
+{
+	return sim->fail_log_ents &&
+	       get_unaligned_le32(buf + FTL_H_MAGIC) == FTL_MAGIC_LOG &&
+	       (get_unaligned_le32(buf + FTL_H_W1) & FTL_LOG_NENT_MASK) >= sim->fail_log_ents;
+}
+
 static int sim_prog(void *ctx, u32 page, const void *buf)
 {
 	struct ftl_sim *sim = ctx;
@@ -178,12 +186,14 @@ static int sim_prog(void *ctx, u32 page, const void *buf)
 		return -EIO;
 	}
 	sim->prog_count++;
-	if (page == sim->fail_prog_page ||
+	if (page == sim->fail_prog_page || full_log_page(sim, buf) ||
 	    (sim->fail_prog_every && sim->prog_count % sim->fail_prog_every == 0)) {
 		u32 i;
 
 		if (page == sim->fail_prog_page)
 			sim->fail_prog_page = SIM_NONE;
+		else if (full_log_page(sim, buf))
+			sim->fail_log_ents = 0;
 		else if (sim->fail_prog_budget && !--sim->fail_prog_budget)
 			sim->fail_prog_every = 0;
 		sim->pstate[page] = SIM_TORN;

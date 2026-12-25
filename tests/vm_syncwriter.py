@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""vm_syncwriter.py ROUNDS SEED FILL% - for vm-syncwrites.sh: small synced writes straight to /dev/cowftl0, and power cuts.
+"""vm_syncwriter.py ROUNDS SEED FILL% LOGFAIL - for vm-syncwrites.sh: small synced writes straight to /dev/cowftl0, and power cuts.
 
 Every 4 KiB sector says which sector and which version it is, in bytes that do not compress.  For each sector it knows the
 version of the last fsync that succeeded and the versions written since.  A round is: write, read everything back; write until
-the power goes; attach again; every sector must hold the synced version or a later one."""
+the power goes; attach again; every sector must hold the synced version or a later one.  With LOGFAIL=1 every round begins with
+single sectors that nobody syncs, until a log page is full of them, and that page does not program."""
 import fcntl, hashlib, math, mmap, os, random, struct, subprocess, sys, time
 
 S, DEV, SIM = 4096, '/dev/cowftl0', '/sys/module/cowftl_simmtd/parameters/'
-rounds, seed, fill = (int(a) for a in sys.argv[1:4])
+rounds, seed, fill, logfail = (int(a) for a in sys.argv[1:5])
 rng = random.Random(seed)
 buf = mmap.mmap(-1, 256 * S)            # page-aligned, for O_DIRECT
 
@@ -124,6 +125,18 @@ def traffic(m, fd, used, count, spread):
             m.sync(fd)
 
 
+def fail_a_log_page(m, fd, used):
+    m.write(fd, rng.randrange(used - 3), 3)     # live only in the log: the commit that replaces the page has to move them
+    m.sync(fd)
+    open(SIM + 'fail_log', 'w').write('900')
+    for i in range(30000):
+        m.write(fd, rng.randrange(used), 1)
+        if i % 100 == 0 and open(SIM + 'fail_log').read().strip() == '0':
+            return
+    print('FAIL no log page filled up')
+    sys.exit(1)
+
+
 def main():
     fd = load('format=sim')
     m = Model(os.lseek(fd, 0, os.SEEK_END) // S)
@@ -134,7 +147,13 @@ def main():
     failed = 0
     for r in range(1, rounds + 1):
         spread = r % 4 != 0
-        traffic(m, fd, used, 6000, spread)
+        try:
+            if logfail:
+                fail_a_log_page(m, fd, used)
+            traffic(m, fd, used, 6000, spread)
+        except OSError as e:
+            print(f'FAIL round {r}: {e.strerror}, with the power still on')
+            sys.exit(1)
         bad = m.check(fd, False)
         cut = int(200 * math.exp(rng.random() * math.log(100)))     # after 200 .. 20,000 programs and erases
         open(SIM + 'cut_after', 'w').write(str(cut))
