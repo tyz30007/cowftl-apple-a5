@@ -95,14 +95,28 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 
 - **Format v6, experimental.** cowftl mounts v2–v6 volumes. It rewrites the superblock as v6 at the first commit, after which older modules refuse the volume.
 - **Testing.**
-  - `make test` runs 47 host tests, with 0 failures (ASan + UBSan, about 10 minutes), including `v6_batch_space` and `make fuzz` (`tests/fuzz_batch.c`).
-  - The tests include crash sweeps that cut power at every NAND operation of the v2/v3 workloads (1,488–2,924 cut points), plus shorter sweeps for the v4–v6 features (48, 51 and 65 cut points).
-  - Real power cuts on the iPad were run on formats v1 and v2 only. v3 had 20 power cuts under ext4 in KVM.
-  - **v4–v6 have had no real or KVM power-cut testing.**
+  - `make test` runs 54 host tests, with 0 failures (ASan + UBSan, about 20 minutes). `make fuzz` (`tests/fuzz_batch.c`) adds random loads of batched writes.
+  - The tests include crash sweeps that cut power at every NAND operation of a workload: the v2/v3 workloads (1,488–2,924 cut points), the v4–v6 features (48, 51 and 65), commits that fall due inside GC (473), and batches in which a log page fails (255).
+  - Power cuts in KVM with v6 (25 Dec 2026): 12 rounds under ext4 (`tests/vm-powerloss.sh`, 8,588 synced files) and 70 rounds of small synced writes to a nearly full volume (`tests/vm-syncwrites.sh`; in 20 of them a log page failed). Nothing that had been synced was lost.
+  - **Real power cuts on the iPad were run on formats v1 and v2 only. v3–v6 have had none.**
+  - GC on the iPad's own NAND (25 Dec 2026, `tests/ipad-gc.py`): 153 MB written in 49 s, 50 blocks collected, 449 sectors copied. All data was right, on the iPad and in a dump of the flash attached in KVM, and nothing else on the volume had changed (`tests/gc_diff.py`). It is one short run, not a soak test.
+  - 13 of the 46 mutations in `tests/mutate.py` do nothing any more, because v6 rewrote the code they patch. `make mutate` lists them as `STALE` and exits with an error. What they stood for (log sync on flush, GC's liveness checks, erase counts in replay) has no mutant in v6.
   - The lock-free read path (`mvcc`) and the parallel `morsel` jobs exist only in the kernel module and have no concurrency test.
+- **Wrong data after a commit inside GC (fixed 25 Dec 2026). Update if you run an older module.**
+  - All versions published here before 25 Dec 2026 have this bug. Data that was synced long ago could read back as zeroes or as another sector's contents, without an error. No power cut is needed.
+  - It takes garbage collection, which starts when `reserve + 4` blocks are free (10 on the iPad). Until a volume has been down to that for the first time, only number 4 below can hit it, and that takes a NAND program failure.
+  - **`/sys/kernel/debug/cowftl/check` doesn't see the damage.** It reported `tree ok` and `counts ok` on every damaged volume. Compare files you care about with another copy.
+  - The new module uses the same on-flash format, so it opens an existing volume as it is. It can't repair data that is already wrong.
+  - The cause: a commit can fall due while GC is copying a block, or while a flush is making room. It reuses a page buffer and empties lists that the interrupted code went on using.
+    1. GC copied the rest of its page from a log page. It has a buffer of its own now (`ftl_meta.c`).
+    2. A flush mapped sectors that the commit had already moved to zero padding. It counts them again now (`flush_inline()` in `ftl_io.c`).
+    3. Pre-evacuation made the same mistake, but only with `write_batch` 1 or 2, or with `compress=0` on a volume that has compressed blocks.
+    4. If a log page failed to program in the middle of a batch, the commit that replaces it could program pages twice, and GC could bring back old data. A log page that the batch might fill is now written before the batch (`ftl_log_make_room()` in `ftl_delta.c`).
+  - In KVM, with small synced writes, default parameters and a power cut every round, the old module lost synced data in 3 of 30 rounds. The fixed one lost none in 60.
+  - Tests: `nested_commit_*` and `log_fail*` in `tests/ftl_test.c`, nine mutants, two more seeds in `make fuzz`, and `tests/vm-syncwrites.sh`. ext4 rounds alone hardly ever reach this code.
 - **Lost-writes bug in early v6 (fixed 23 Dec 2026).**
   - Earlier v6 commits could fail batched raw-data writes with `ENOSPC` once every flash block had been written (because `ftl_user_space_sid()` checked for 1 page free instead of the full 4-page batch), and `ftl_blk.c` unconditionally wrote `BLK_STS_OK` into `bio->bi_status` on chained split bios, silently hiding those write errors until ext4 went read-only.
-  - Fixed in `ftl_io.c` (reserve space for the full staged batch) and `ftl_blk.c` (`cowftl_end_bio()` never overwrites an existing error status). Verified with `v6_batch_space`, the `batch-no-room` mutant, `make fuzz`, and multi-writer ext4 runs in KVM (`tests/vm-writers.sh`: 1,733 and 1,457 files, 0 wrong; the unfixed code lost writes and forced ext4 read-only). Sustained write bursts have been tested in KVM only, not on live iPad NAND.
+  - Fixed in `ftl_io.c` (reserve space for the full staged batch) and `ftl_blk.c` (`cowftl_end_bio()` never overwrites an existing error status). Verified with `v6_batch_space`, the `batch-no-room` mutant, `make fuzz`, and multi-writer ext4 runs in KVM (`tests/vm-writers.sh`: 1,733 and 1,457 files, 0 wrong; the unfixed code lost writes and forced ext4 read-only). On the iPad's NAND, one burst of 153 MB has been tested (see Testing).
 - **Checksums.**
   - With `fast_cksum=1` (the default), log pages and compressed pages carry a 2-word additive checksum instead of CRC32.
   - Uncompressed data pages carry no checksum.
@@ -110,7 +124,7 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 - **Patches.**
   - Regenerated on 22 Dec 2026 with `git format-patch` from three commits on the author's Project-Cascadia branch `orchard-improvements`. They apply, in order, to its base `6acb8be`. That base isn't published yet, so on upstream Cascadia they still need rebasing.
   - Patch 0003 no longer remounts the UBIFS root with `no_chk_data_crc`. The NAND's ECC doesn't cover bus-capture errors, so the UBIFS data CRC is the check that catches them.
-  - The author's iPad runs patches 0001 and 0002 since kernel `#57` (22 Dec 2026; currently `#63`), so cowftl uses batched twin-bus NAND I/O. `ipad/desktop-labwc` no longer waits for `/mnt/cowftl` or exports `MESA_SHADER_CACHE_DIR` (the deployed Mesa is built with `-Dshader-cache=disabled`).
+  - The author's iPad runs patches 0001 and 0002 since kernel `#57` (22 Dec 2026; currently `#64`), so cowftl uses batched twin-bus NAND I/O. `ipad/desktop-labwc` no longer waits for `/mnt/cowftl` or exports `MESA_SHADER_CACHE_DIR` (the deployed Mesa is built with `-Dshader-cache=disabled`).
 - **Power-off.** PID 1 on the iPad (`/sbin/p105-stage2`) remounts only `/` read-only before it powers off. `ipad/cowftl-guard`, which `cowftl-boot` starts, unmounts the cowftl mounts and runs `rmmod cowftl` inside PID 1's 2-second window, and logs to `/var/log/cowftl-guard.log`. Without it, every power-off left ext4 needing journal recovery and cowftl replaying its log. Verified on 22 Dec: done in 250 ms, and at the next boot there was no ext4 recovery and 0 log entries replayed. Its on-device test is `tests/guard_test.sh`.
 - **Hot-library bind mounts (deprecated).** If `/mnt/cowftl/hotlibs/manifest.txt` exists, `ipad/cowftl-boot` bind-mounts copies of the four largest desktop libraries from cowftl over `/usr/lib`. Don't create that manifest, for two reasons:
   - `rename()` onto a bind-mounted file fails with `EBUSY`, so `apk` can't upgrade those packages while the copies are mounted;

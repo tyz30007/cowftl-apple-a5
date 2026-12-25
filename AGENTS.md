@@ -31,19 +31,23 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
    4. Rebuild `cowftl.ko` against the exact new kernel build tree, and install it with `ipad/install-ipad.sh`. The script stamps `/lib/modules/<krel>/extra/cowftl.kernel` with that tree's `uname -v` (`UTS_VERSION`), and it can stage the module before the new kernel boots. `cowftl-boot` refuses to load a module stamped for a different kernel. The volume then simply stays unattached, which is safe.
    5. Every build must get a new `#N`. Never reset the kernel tree's `.version` counter: `install-ipad.sh` checks `#N` against it, and boot-set records identify kernels by it.
 3. **Run integrity checks after any FTL or I/O change:**
-   - Host unit tests: `make test`. It takes about 10 minutes under ASan + UBSan.
-   - On the device: `cat /sys/kernel/debug/cowftl/check` must report `tree ok (0), <N> keys; counts ok (0)`.
+   - Host unit tests: `make test`. It takes about 20 minutes under ASan + UBSan.
+   - On the device: `cat /sys/kernel/debug/cowftl/check` must report `tree ok (0), <N> keys; counts ok (0)`. That covers the tree and the block counts, **not the data**: it reported `ok` on volumes with wrong data. Only reading data back and comparing it shows that.
+   - After a change to GC, commit, the log or the write streams, also run `make fuzz`, and `GUEST=vm-syncwrites.sh tests/vmtest.sh 40` once as it is, once with `KAPPEND="KOPTS=memdelta_max=4160"` and once with `KAPPEND="FILL=80 LOGFAIL=1"`. ext4 rounds alone hardly ever reach a commit inside GC.
+   - A test counts only once it has failed on the broken code. Run the same test, with the same seed, on the module before the fix.
 4. **On-flash format and recovery changes need crash evidence:**
    - Any change to the format or to replay/commit/GC needs a host crash sweep that cuts power at **every** NAND operation of its workload (see `crash_sweep_small`), plus mutants in `tests/mutate.py` that the tests catch.
    - Run real power-cut rounds (`tests/ipad-powerloss.sh`, `pl_drive.py`) before the volume holds anything that can't be replaced.
-   - Status: format v4–v6 have had neither a full sweep nor real power cuts.
+   - Status: format v4–v6 have had sweeps of their features and power cuts in KVM (README, Testing), but no real power cuts.
 5. **Don't reintroduce hot-library bind mounts.** Bind-mounting copies of `/usr/lib` libraries from cowftl was tried and retired, for two reasons:
    - `rename()` onto a bind-mounted file fails with `EBUSY`, and copying onto a read-only bind fails with `EROFS`, so `apk upgrade` of those packages breaks;
    - cold launches were no faster (see README).
 
    The cowftl volume holds write-heavy data that can be replaced: `/home/browser`, the Mesa shader cache and `/var/lib/p105-prefetch`.
-6. **Never reuse pre-commit PPAs across `ftl_commit()`, and patch `ftl_blk.c` with unique context:**
+6. **Never carry state across a call that can commit, and patch `ftl_blk.c` with unique context:**
    - `ftl_commit()` calls `ftl_evacuate_log_data()`, which moves inline log-resident sectors to new data-block PPAs. Any caller (such as `ftl_trim()`) that caches `cur = ftl->l2p[lba]` or `e->ppa` MUST look `cur` up again after `ftl_commit()`, before calling `ftl_map_update_known()`.
+   - `ftl_stream_add()`, `ftl_cstream_add_raw()`, `ftl_user_space_sid()` and `ftl_ensure_free()` can commit too, directly or through GC. A commit overwrites `pg_b` and `comp_tmp`, sorts and resets memdelta, and writes out the user stream's staged slots. Nothing taken from any of these before such a call is valid after it: no pointer, no memdelta entry, no slot count. Three of the four bugs fixed on 25 Dec 2026 came from this (README, Status), the fourth from the next point.
+   - A log page that fails to program is replaced by a commit. Call `ftl_log_make_room()` before programming a batch whose mappings go to the log, and look a mapping up again if `ftl->stats.commits` has moved.
    - `mutex_lock(&dev->ftl->lock);` appears several times in `ftl_blk.c`. Include unique surrounding context in every edit so that a lock is never doubled or dropped.
 7. **Performance claims need a same-session baseline:**
    - Compare against the other file system, or the previous build, measured in the same session with the same tool and file.
@@ -97,3 +101,4 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
      - dmesg has no `EXT4-fs (cowftl0): recovery complete`;
      - `/sys/kernel/debug/cowftl/stats` shows `replayed 0`.
 5. After any change to `ipad/cowftl-guard`, run `tests/guard_test.sh` on the iPad. It works on a scratch tmpfs and doesn't touch cowftl.
+6. Before a new module goes onto a volume with data on it, open a dump of that volume with it in KVM (`GUEST=vm-image.sh`, or `GUEST=vm-gc.sh` to make GC run over it). `tests/ipad-gc.py` runs the same GC test on the device. It fills the volume and leaves its files for you to delete.
