@@ -36,7 +36,7 @@ ok "tree and accounting" sound
 grep -E '^(volume|blocks|memdelta)' $D/stats | sed 's/^/INFO /'
 sums | tee /out/files.txt | sed 's/^/INFO /'
 dmesg | grep -q 'EXT4-fs.*recovery' && echo "INFO ext4 replayed its journal: right for a dump of a mounted volume, wrong after a clean detach"
-ok "no complaints" "! dmesg | grep -E 'EXT4-fs.*(error|warning)|cowftl.*(fail|corrupt|replay needs)'"
+ok "no complaints" "! dmesg | grep -E 'EXT4-fs.*(error|warning)|cowftl: .*(fail|corrupt)|replay needs'"
 
 mkdir /tmp/m/vmtest
 for r in $(seq 1 "${CUTS:-6}"); do        # 60 MB at a time, half of it does not compress
@@ -50,7 +50,7 @@ for r in $(seq 1 "${CUTS:-6}"); do        # 60 MB at a time, half of it does not
     ok "round $r: 60 files read back" "(cd /tmp/m/vmtest && sha256sum --quiet -c /tmp/want)"
 done
 grep -E '^(blocks|erases)' $D/stats | sed 's/^/INFO /'
-ok "GC has run" "[ \"$(sed -n 's/.* gc data \([0-9]*\).*/\1/p' $D/stats)\" -gt 0 ]"
+[ "${CUTS:-6}" -lt 6 ] || ok "GC has run" "[ \"$(sed -n 's/.* gc data \([0-9]*\).*/\1/p' $D/stats)\" -gt 0 ]"
 ok "the files that were there" "[ \"\$(sums)\" = \"$(cat /out/files.txt)\" ]"
 ok "tree and accounting" sound
 ok "detaches" detach

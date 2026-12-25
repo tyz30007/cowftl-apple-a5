@@ -71,6 +71,9 @@ kver=${FOR_KERNEL:-$running}
 [ "${kver%% *}" = "#$(cat "$KTREE/.version")" ] ||
     die "the module was built against kernel build #$(cat "$KTREE/.version"), installing for '$kver'"
 on 'grep -q "\"apple-nand-raw\"$" /proc/mtd' || die "no apple-nand-raw on the iPad (kernel command line without apple_ftl.mtd_raw=N)"
+# busybox depmod takes every file with .ko in its name for a module: an old copy beside it becomes "cowftl"
+old=$(on "ls /lib/modules/$krel/extra 2>/dev/null | grep '^cowftl[.]ko.' || true")
+[ -z "$old" ] || die "old copies beside the module, move them away first: $(echo $old)"
 echo "kernel: $krel; running '$running'; installing for '$kver'; apple-nand-raw present"
 
 # 2. the files
