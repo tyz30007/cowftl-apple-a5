@@ -77,7 +77,7 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
   - `badwolf` 1375 ms.
 
   This gain comes from the page cache, not from where the files are stored: on 17 Dec, warm starts took the same time on both file systems (0.24 s).
-- **AIC1 spurious `Err` interrupts at idle, per 5 s** (19–20 Dec, short idle samples): +41 to +52 before patch 0002, +1 after.
+- **AIC1 `Err` interrupts: no gain from patch 0002.** Until 25 Dec 2026 this README said that the patch cut them at idle from 41–52 to 1 per 5 s. That was probably the screen, not the patch: the count follows `autorotate`'s polling of the accelerometer, about 8 per second with the screen on and none in standby. Kernels with and without the patch average about the same while the iPad is in use (22 Dec).
 - **Boot attach of the 171 MiB volume:**
   - 0.74 s on 20 Dec (30,968 keys);
   - 0.88 s on 21 Dec (9,707 log entries replayed);

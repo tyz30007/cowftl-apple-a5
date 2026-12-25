@@ -10,9 +10,9 @@ boot mdelay(50). i2c-s5l8940x.c (files-sandcastle-port): flush posted
 APB writes; this hunk existed only in the published patch 0002, made
 directly in stage4/real-slim on 20 Dec and wiped by the 21 Dec rebuild.
 
-Status: on the 20 Dec kernel (#30) idle spurious Err IRQs went from
-+41..52 to +1 per 5 s. NOT in the kernel the iPad runs (#28 of 21 Dec),
-which has the previous aic1 file plus stage4/patches-perf/0003.
+Status: on the iPad since kernel #57 (22 Dec). It makes no difference to
+the Err count in /proc/interrupts; an earlier version of this text said it
+did, probably from samples taken with the screen on and off.
 
 Committed on 22 Dec from the uncommitted worktree.
 ---
