@@ -92,12 +92,14 @@ Seconds after the kernel's start, one start each, both shut down properly before
 | dock drawn | 6.33 | 5.40 |
 | bar drawn, the last part of the desktop | 6.60 | 5.44 |
 
+How soon the root is there depends on how much of cowftl's log has to be replayed. In the four ordinary starts that were recorded it was mounted after 0.90, 0.95, 1.05 and 1.26 s, with 0, 0, 5,107 and 16,067 entries.
+
 **This doesn't compare two file systems.** The kernels differ, and so does `boot-preload`, a program that reads a start's files ahead (it isn't part of this repository). It matters a lot:
 
 - At first the desktop did *not* come sooner from cowftl. `labwc`'s icon library opens 705 directories, 640 of them empty. On UBIFS they are entries of an index that is in memory. On ext4 each is a block of its own, read one after the other. `labwc` took about 3 s to get ready instead of 1.7.
 - Since the evening of 26 Dec `boot-preload` reads the file system's own blocks (directories, inodes, block maps) ahead as well, and `labwc` takes about 1.6 s.
 
-What that gains, in starts after real power cuts. Medians, seconds after the root is mounted, lowest and highest in brackets:
+What reading them ahead gains, in starts after real power cuts. Medians, seconds after the root is mounted, lowest and highest in brackets:
 
 | | files only (4 starts) | the file system's own blocks as well (6 starts) |
 |---|---|---|

@@ -1,0 +1,318 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# cowftl-root - boot the iPad once from a root on cowftl, with the UBIFS root as the way back.
+#
+# How a boot gets there.  Stage 1 (in the kernel image) mounts the UBIFS root as always and runs its /sbin/p105-nand-init
+# as PID 1.  If /etc/cascadia/cowftl-root.next exists, that runs `cowftl-root prepare DIR` as a child with a time limit.
+# Only if prepare returns 0 does PID 1 make DIR the root (pivot_root) and start the usual stage 2 there.  Anything else -
+# a failed check, a hang, a broken script - and the boot goes on from UBIFS as if nothing had been asked for.
+#   So this needs no other kernel, no other command line, nothing in the boot slot and no kexec.
+#
+# One boot only: prepare takes the request away, and has that on the flash, before it touches cowftl.  Whatever happens
+# after that - a panic, a frozen screen, a power cut - the next boot is an ordinary one.
+#
+# The root is a directory of the volume (default /rootfs), so the browser's data beside it stays where it is.
+#
+#   cowftl-root populate      copy what a boot to the desktop needs from the running root to the volume, and seal it
+#   cowftl-root compare [N]   read a boot's files from both file systems, cold, N rounds: is cowftl faster at all?
+#                             (RDTOOL=PROGRAM, tests/rdtool.c: also from each in the way that is fastest there)
+#   cowftl-root seal          write the marker again: hashes of the programs without which nobody gets in
+#   cowftl-root arm | disarm  ask for the next boot, or take that back
+#   cowftl-root status
+#   cowftl-root remove        delete the root from the volume
+#   cowftl-root prepare DIR   (by p105-nand-init) every check, then the root mounted read-write on DIR
+#   cowftl-root undo DIR      (by p105-nand-init) unmount and unload again
+#   cowftl-root entered       (by p105-nand-init, on the new root) put UBIFS to rest, read ahead
+#
+# Only arm changes how the iPad boots, and that once.
+# /etc/cascadia/cowftl-root.conf may set ROOTDIR=/rootfs, FSCK=1, CHECK=1 (0 leaves that check out: for timing boots).
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+E=/etc/cascadia; NEXT=$E/cowftl-root.next; TRIED=$E/cowftl-root.tried; LOG=/var/log/cowftl-root.log
+DEV=/dev/cowftl0; VOL=/mnt/cowroot.vol; DBG=/sys/kernel/debug/cowftl; MARK=.cowftl-rootfs-ok
+S=${COWROOT_SRC:-}	# tests: the root to copy, if it isn't the running one
+ROOTDIR=/rootfs FSCK=1 CHECK=1
+[ -r $E/cowftl-root.conf ] && . $E/cowftl-root.conf
+KDIR=/lib/modules/$(uname -r)/extra
+
+say() {
+    echo "cowftl-root: $*"
+    [ -w /dev/kmsg ] && echo "cowftl-root: $*" > /dev/kmsg
+    { echo "$(cut -d' ' -f1 /proc/uptime) $*" >> $LOG; } 2>/dev/null
+    return 0
+}
+die() { echo "cowftl-root: $*" >&2; exit 1; }
+mounted() { awk -v m="$1" '$2 == m { f = 1 } END { exit !f }' /proc/mounts; }
+loaded() { grep -q '^cowftl ' /proc/modules; }
+volume() { awk -v d=$DEV '$1 == d { print $2; exit }' /proc/mounts; }	# where cowftl-boot mounted it
+roottype() { awk '$2 == "/" { t = $3 } END { print t }' /proc/mounts; }
+
+# Unmount and unload, so that cowftl-boot finds everything as on any other boot.
+undo() {
+    # what a prepare that was killed for taking too long may have left running
+    killall -KILL e2fsck 2>/dev/null
+    if [ -n "$1" ] && mounted "$1"; then umount "$1" || umount -l "$1"; fi
+    if mounted $VOL; then umount $VOL || umount -l $VOL; fi
+    n=0
+    while loaded && ! grep -q "^$DEV " /proc/mounts && [ $n -lt 20 ]; do
+        rmmod cowftl 2>/dev/null && break
+        sleep 0.2; n=$((n + 1))
+    done
+}
+no() { say "no: $*. Going on from UBIFS"; undo "$DIR"; exit 1; }
+
+# The programs nobody gets in without, by the hashes taken when the root was made: `check` in debugfs looks at cowftl's
+# tree and counts only, and e2fsck at ext4's metadata.  Neither reads a file.  Nothing here that a running system changes
+# (keys, passwd): that would refuse the second boot.
+seal() {	# DIR
+    ( cd "$1" || exit 1
+      ld=$(echo lib/ld-musl-*.so.1); [ -f "$ld" ] || { echo "no musl loader in $1"; exit 1; }
+      f="bin/busybox $ld"
+      if [ -f usr/sbin/dropbear ]; then
+          # and what it is linked with, from this root
+          for x in usr/sbin/dropbear $(chroot . "/$ld" --list /usr/sbin/dropbear 2>/dev/null | sed -n 's|.*=> /\([^ ]*\) .*|\1|p'); do
+              case " $f " in *" $x "*) ;; *) [ -f "$x" ] && f="$f $x" ;; esac
+          done
+      fi
+      # shellcheck disable=SC2086 # a list of names without blanks
+      { echo "cowftl-rootfs 1 kernel $(uname -v)"; sha256sum $f; } > $MARK.new && sync $MARK.new && mv $MARK.new $MARK && sync . )
+}
+sealed() {	# DIR
+    [ -s "$1/$MARK" ] || { echo "no marker $1/$MARK"; return 1; }
+    [ "$(head -n1 "$1/$MARK")" = "cowftl-rootfs 1 kernel $(uname -v)" ] || { echo "made under another kernel, populate again"; return 1; }
+    ( cd "$1" && sed 1d $MARK > /dev/shm/cowroot.sums && grep -q ' bin/busybox$' /dev/shm/cowroot.sums &&
+      grep -q ' lib/ld-musl-' /dev/shm/cowroot.sums && sha256sum -c -s /dev/shm/cowroot.sums ) ||
+        { echo "a program it needs is missing or changed"; return 1; }
+}
+
+prepare() {
+    DIR=${1:?where to}
+    [ -e $NEXT ] || exit 1
+    # First of all the request goes, for good.  Not possible (a read-only root)?  Then not at all: it would come back.
+    { mv -f $NEXT $TRIED && sync $E && sync && [ ! -e $NEXT ]; } 2>/dev/null || no "can't take the request away"
+    say "asked to boot from cowftl ($DEV$ROOTDIR)"
+    [ -e $E/cowftl.off ] && no "$E/cowftl.off is there"
+    grep -q '"apple-nand-raw"$' /proc/mtd || no "no apple-nand-raw in /proc/mtd"
+    [ -f $KDIR/cowftl.ko ] || no "$KDIR/cowftl.ko missing"
+    [ "$(cat $KDIR/cowftl.kernel 2>/dev/null)" = "$(uname -v)" ] || no "cowftl.ko is for another kernel"
+    loaded && no "cowftl is loaded already"
+    # It reads the UBIFS root's files ahead, which this boot won't use.
+    killall boot-preload 2>/dev/null
+    OPTS="mtd=apple-nand-raw"; [ -r $E/cowftl.conf ] && . $E/cowftl.conf
+    # shellcheck disable=SC2086 # a list of module parameters
+    insmod $KDIR/cowftl.ko $OPTS || no "insmod failed"
+    n=0; while [ ! -b $DEV ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    [ -b $DEV ] || no "no $DEV"
+    if [ "$CHECK" = 1 ]; then
+        c=$(cat $DBG/check 2>&1)
+        case $c in *"tree ok (0)"*"counts ok (0)"*) ;; *) no "check says: $c" ;; esac
+    fi
+    mkdir -p $VOL "$DIR" || no "mkdir"
+    # A volume that was cut off has a journal to replay, and e2fsck -n would call that an error.  Mounting replays it.
+    mount -t ext4 -o ro $DEV $VOL || no "ext4 won't mount"
+    if [ "$FSCK" = 1 ]; then
+        umount $VOL || no "umount before e2fsck"
+        # -n: it changes nothing.  Never -y here: see README, "I/O errors when reading good data".
+        o=$(e2fsck -fn $DEV 2>&1) || no "e2fsck: $(echo "$o" | grep -v '^Pass\|^e2fsck' | head -n 2 | tr '\n' ' ')"
+        mount -t ext4 -o ro $DEV $VOL || no "ext4 won't mount again"
+    fi
+    r=$VOL$ROOTDIR
+    [ -d "$r" ] || no "no $ROOTDIR on the volume"
+    w=$(sealed "$r") || no "$w"
+    mount -o remount,rw,noatime,discard $VOL || no "not writable"
+    grep -q "^$DEV $VOL ext4 rw[, ]" /proc/mounts || no "ext4 stayed read-only"
+    # What belongs to this boot, not to the root: the stage 2 of the kernel that runs, this script, the keys that get in.
+    for f in /sbin/p105-stage2 /usr/local/sbin/cowftl-root /root/.ssh/authorized_keys; do
+        [ -f $f ] || continue
+        cmp -s $f "$r$f" && continue
+        { mkdir -p "$r${f%/*}" && cp -p $f "$r$f"; } || no "couldn't copy $f"
+    done
+    [ -x "$r/sbin/p105-stage2" ] || no "no /sbin/p105-stage2 there"
+    mkdir -p "$r/proc" "$r/sys" "$r/dev" "$r/run" "$r/tmp" "$r/mnt/ubifs" "$r/var/log" || no "mkdir on the volume"
+    # its programs run at all: loader, busybox, a shell that can read stage 2
+    chroot "$r" /bin/sh -n /sbin/p105-stage2 || no "its shell doesn't run"
+    # and the way in from outside
+    [ ! -x /usr/sbin/dropbear ] || chroot "$r" /usr/sbin/dropbear -V >/dev/null 2>&1 || no "its ssh server doesn't run"
+    # pivot_root wants a mount of its own; a directory of the volume becomes one by a bind mount
+    { mount --bind "$r" "$DIR" && umount $VOL; } || no "bind mount"
+    sync
+    say "every check passed"
+    exit 0
+}
+
+entered() {
+    u=/mnt/ubifs
+    # Nothing writes to it any more.  Read-only now, so that whatever happens to this boot, it was closed cleanly.
+    if mount -o remount,ro $u; then say "root is $DEV$ROOTDIR; the UBIFS root is on $u, read-only"
+    else say "root is $DEV$ROOTDIR; the UBIFS root on $u would NOT go read-only"; fi
+    if [ -x /usr/local/sbin/boot-preload ] && [ ! -e $E/boot-preload.off ]; then
+        cd / && BOOT_PRELOAD_READERS=2 exec /usr/local/sbin/boot-preload boot .
+    fi
+}
+
+# What a boot to the desktop uses (the list boot-preload recorded), the programs in it with their libraries, every link and
+# directory, every small file, and what a rescue needs.  Left out: old kernels, games, Python, and the browser, which
+# doesn't start from such a root.
+SMALL=${SMALL:-8}	# KiB
+populate() {
+    L=/var/lib/boot-preload/list
+    [ -s "$S$L" ] || die "no $L: which files does a boot need?"
+    m=$(volume); [ -n "$m" ] || die "$DEV is not mounted (cowftl-boot does that)"
+    [ -n "$S" ] || [ "$(roottype)" = ubifs ] || die "run this on the UBIFS root"
+    N=$m$ROOTDIR.new; T=/tmp/cowroot; rm -rf "$N" $T; mkdir -p "$N" $T || exit 1
+    cd "$S/" || exit 1
+    find . -xdev \( -path ./boot -o -path ./tmp -o -path ./run -o -path ./proc -o -path ./sys -o -path ./dev -o -path ./mnt \
+        -o -path './home/*' -o -path './root/boot-*' -o -path './root/predeploy*' -o -path './root/.cache' -o -path './var/cache/*' \
+        -o -path './var/log/*' -o -path './var/lib/p105-prefetch/*' -o -path './usr/lib/python3*' -o -path './usr/lib/girepository*' \
+        -o -path ./usr/share/games -o -path ./usr/share/mime -o -path './usr/share/icons/*' -o -path ./usr/share/alsa/ucm2 \
+        -o -path './usr/share/terminfo/*' -o -path ./usr/share/zoneinfo -o -path ./usr/share/X11/locale \) -prune \
+        -o \( -type d -o -type l -o \( -type f -size -$((SMALL * 2 + 1)) \) \) -print > $T/list
+    # people's directories, without what is in them
+    for p in ./home/*; do [ -d "$p" ] && echo "$p"; done >> $T/list
+    sed 1d ".$L" | cut -f3 | while IFS= read -r p; do
+        [ -f ".$p" ] || continue
+        case $p in /boot/*|/tmp/*|/run/*|/home/*|/mnt/*|/root/predeploy*) ;; *) echo ".$p" ;; esac
+    done >> $T/list
+    for p in ./usr/share/terminfo/l/linux ./usr/share/terminfo/f/foot ./usr/share/terminfo/x/xterm ./usr/share/terminfo/x/xterm-256color \
+             ./usr/local/sbin/cowftl-root ./usr/local/sbin/boot-preload ".$L" ".$KDIR/cowftl.ko"; do
+        [ -e "$p" ] && echo "$p"
+    done >> $T/list
+    # what a rescue needs, and every program the boot read (some it only looked into), each with all the libraries it loads.
+    # Not the browser's: they are 150 MiB
+    ld=$(echo ./lib/ld-musl-*.so.1); echo "$ld" >> $T/list
+    { printf '%s\n' ./bin/busybox ./usr/sbin/dropbear ./sbin/e2fsck ./sbin/mke2fs
+      sed 1d ".$L" | cut -f3 | grep -E '/s?bin/[^/]*$|/libexec/' | grep -v '/badwolf$' | sed 's/^/./'; } | sort -u | while IFS= read -r p; do
+        [ -f "$p" ] || continue
+        echo "$p"
+        head -c 4 "$p" | grep -q ELF || continue
+        "$ld" --list "$p" 2>/dev/null | sed -n 's|.*=> \(\.\{0,1\}/[^ ]*\) .*|\1|p' | while IFS= read -r l; do
+            l=$(readlink -f "$l"); echo ".${l#"$S"}"
+        done
+    done >> $T/list
+    # every directory on the way to a file, for its owner and mode
+    awk '{ print; while (sub("/[^/]*$", "") && $0 != "" && !($0 in d)) { d[$0] = 1; print } }' $T/list | sort -u > $T/l2
+    # a file with several names counts once
+    need=$(tr '\n' '\0' < $T/l2 | xargs -0 stat -c '%F|%s|%i' |
+        awk -F'|' '$1 ~ /^regular/ && !($3 in s) { s[$3] = 1; k += int(($2 + 4095) / 4096) * 4 } $1 == "directory" { k += 4 } END { print k + 0 }')
+    old=0; [ ! -d "$m$ROOTDIR" ] || old=$(du -sk "$m$ROOTDIR" | cut -f1)
+    have=$(df -k "$m" | awk 'END { print $2 - $3 }')	# root may use the reserved blocks too
+    echo "$(grep -c . $T/l2) names, $((need / 1024)) MiB; $((have / 1024)) MiB free on the volume$([ "$old" = 0 ] || echo ", and $((old / 1024)) MiB in the last one")"
+    if [ $((need + 8192)) -ge "$have" ]; then
+        # no room for two: the old one goes first
+        [ "$old" != 0 ] && [ $((need + 8192)) -lt $((have + old)) ] || { rm -rf "$N"; die "too much: it would leave less than 8 MiB"; }
+        rm -rf "$m$ROOTDIR"; sync
+    fi
+    # the list names everything itself, so directories go without their contents
+    tar -cf - --no-recursion -T $T/l2 2>$T/err | tar -xf - -C "$N" 2>$T/err2 || { cat $T/err $T/err2 >&2; rm -rf "$N"; die "copying failed"; }
+    mkdir -p "$N/proc" "$N/sys" "$N/dev" "$N/run" "$N/tmp" "$N/mnt/ubifs" "$N/var/log" "$N/var/tmp" "$N/var/cache" "$N/home" "$N/boot"
+    chmod 1777 "$N/tmp" "$N/var/tmp"; rm -f "$N$NEXT" "$N$TRIED" "$N$E/cowftl.off"
+    # compare with what is on the flash, not with what the page cache still has
+    sync; echo 3 > /proc/sys/vm/drop_caches
+    while IFS= read -r p; do
+        if [ -L "$p" ]; then [ "$(readlink "$p")" = "$(readlink "$N/$p")" ] || echo "differs: $p"
+        elif [ -f "$p" ]; then cmp -s "$p" "$N/$p" || echo "differs: $p"
+        else [ -e "$N/$p" ] || echo "missing: $p"; fi
+    done < $T/l2 > $T/bad
+    # state files may have moved on while they were copied
+    grep -v '^differs: ./var/\|^differs: ./root/\.\|^[a-z]*: \..*/cowftl-root\.\(next\|tried\)$' $T/bad > $T/bad2
+    if [ -s $T/bad2 ]; then head -n 5 $T/bad2 >&2; rm -rf "$N"; die "$(grep -c . $T/bad2) names are not right in the copy"; fi
+    seal "$N" || { rm -rf "$N"; die "no marker"; }
+    rm -rf "$m$ROOTDIR.old"; [ ! -d "$m$ROOTDIR" ] || mv "$m$ROOTDIR" "$m$ROOTDIR.old"
+    mv "$N" "$m$ROOTDIR" && sync && rm -rf "$m$ROOTDIR.old" $T
+    echo "ready: $m$ROOTDIR, $(($(du -sk "$m$ROOTDIR" | cut -f1) / 1024)) MiB, every file compared"
+}
+
+# The question before any boot: does a boot's reading go faster from cowftl?  Both sides are fresh copies, written in the
+# same order, that nobody runs from (so neither has its files in memory already); UBIFS gets one for this, and loses it again.
+# A faster boot from cowftl would not answer it: that root is small and new, the UBIFS one large and written over months.
+compare() {
+    m=$(volume); K=$m$ROOTDIR; U=/root/.cowroot-compare; T=/tmp/cowroot.cmp; F=/sys/module/apple_ftl/parameters
+    [ -n "$m" ] && [ -d "$K" ] || die "no root on the volume: populate first"
+    [ "$(roottype)" = ubifs ] || die "run this on the UBIFS root"
+    [ -x /usr/local/sbin/boot-preload ] || die "no boot-preload"
+    slots=$(cat $F/mtd_rcache_slots) || die "no $F"
+    A=/sys/block/${DEV#/dev/}/queue/read_ahead_kb; ra=$(cat $A); G=/sys/module/cowftl/parameters/gather; g=$(cat $G 2>/dev/null)
+    trap 'echo "$slots" > $F/mtd_rcache_slots; echo "$ra" > $A; [ -z "$g" ] || echo "$g" > $G; rm -rf $U $T "$m/.cmp" /root/.cmp' EXIT; trap 'exit 1' INT TERM HUP
+    rm -rf $U; mkdir -p $U $T; echo "copying it to UBIFS for the comparison..."
+    # populate wrote the other one by name
+    (cd "$K" && find . | sort > $T/names && tar -cf - --no-recursion -T $T/names) | tar -xf - -C $U || die "copying failed"
+    sync
+    cold() {	# page cache, slab, and the NAND driver's own page cache
+        sync; echo 3 > /proc/sys/vm/drop_caches; echo 0 > $F/mtd_rcache_slots
+        for x in $(sed -n 's/^\(mtd[0-9]*\):.*"apple-nand\(-raw\)\{0,1\}"$/\1/p' /proc/mtd); do dd if=/dev/$x of=/dev/null bs=16384 count=1 2>/dev/null; done
+        echo "$slots" > $F/mtd_rcache_slots
+    }
+    busy() { awk '/^cpu / { print $2 + $3 + $4 + $7 + $8 }' /proc/stat; }	# both CPUs, 1/100 s
+    one() {	# NAME WHAT COMMAND...
+        n=$1 w=$2; shift 2
+        p0=$(cat $F/rcache_misses); b0=$(busy); t0=$(cut -d' ' -f1 /proc/uptime); "$@" >$T/out 2>&1; r=$?
+        t1=$(cut -d' ' -f1 /proc/uptime); b1=$(busy); p1=$(cat $F/rcache_misses)
+        echo "$w $n $(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }') $(awk -v a="$b0" -v b="$b1" 'BEGIN { printf "%.2f", (b - a) / 100 }') $((p1 - p0))" >> $T/r
+        [ $r = 0 ] || echo "NOTE: $w on $n returned $r"
+        [ "$1" != "$RDTOOL" ] || cut -d' ' -f3,4 $T/out >> $T/read.$n	# pages read, files not there
+    }
+    # shellcheck disable=SC2317 # called through one()
+    syncs() { i2=0; mkdir -p "$1"; while [ $i2 -lt 50 ]; do dd if="$K/bin/busybox" of="$1/$i2" bs=4k count=1 skip=$i2 conv=fsync 2>/dev/null || return 1; i2=$((i2 + 1)); done; }
+    i=0
+    while [ $i -lt "${1:-3}" ]; do
+        # who goes first changes every round
+        o="ubifs cowftl"; [ $((i % 2)) = 0 ] || o="cowftl ubifs"
+        for fs in $o; do
+            d=$U; s=/root/.cmp; [ $fs = ubifs ] || { d=$K; s=$m/.cmp; }
+            cold; BOOT_PRELOAD_READERS=2 one $fs boot-files /usr/local/sbin/boot-preload boot "$d"
+            # The same files, from each in the way that is fastest there: UBIFS reads only for somebody who waits, so more
+            # of them wait; ext4 on cowftl can be asked for what is needed next.  RDTOOL=tests/rdtool.c, built for this machine.
+            if [ -n "$RDTOOL" ]; then
+                how="4 0"; [ $fs = ubifs ] || how="2 512"
+                # shellcheck disable=SC2086 # two numbers
+                cold; one $fs boot-best "$RDTOOL" list "$d" "$K/var/lib/boot-preload/list" $how
+            fi
+            [ ! -x "$d/usr/bin/waybar" ] || { cold; one $fs waybar chroot "$d" /usr/bin/waybar --version; }
+            if [ -n "$RDTOOL" ] && [ $fs = cowftl ]; then	# what of it is due to what
+                [ -z "$g" ] || { echo 0 > $G; cold; BOOT_PRELOAD_READERS=2 one $fs gather-off /usr/local/sbin/boot-preload boot "$d"; echo "$g" > $G; }
+                [ ! -x "$d/usr/bin/waybar" ] || { echo 32 > $A; cold; one $fs waybar-ra32 chroot "$d" /usr/bin/waybar --version; echo "$ra" > $A; }
+            fi
+            cold; one $fs find-all find "$d" -type f -size +0 -name '*.conf'
+            sync; one $fs 50-syncs syncs $s; rm -rf $s
+        done
+        i=$((i + 1))
+    done
+    rm -f "$K/run/boot-preload.status"
+    [ -z "$RDTOOL" ] || [ "$(sort -u $T/read.ubifs)" = "$(sort -u $T/read.cowftl)" ] || echo "NOTE: boot-best didn't read the same from both"
+    echo; echo "median of ${1:-3} rounds: time s, CPU s, flash pages       UBIFS                  cowftl"
+    for w in boot-files boot-best gather-off waybar waybar-ra32 find-all 50-syncs; do
+        grep -q "^$w " $T/r || continue
+        for fs in ubifs cowftl; do
+            for c in 3 4 5; do awk -v w=$w -v f=$fs -v c=$c '$1 == w && $2 == f { print $c }' $T/r | sort -n | awk '{ v[NR] = $1 } END { print NR ? v[int((NR + 1) / 2)] : "-" }'; done
+        done | tr '\n' ' ' | awk -v w=$w '{ printf "%-46s %6s %6s %6s   %6s %6s %6s", w, $1, $2, $3, $4, $5, $6; if ($1 != "-") printf "   time %+.0f%%", ($1 > 0) ? ($4 / $1 - 1) * 100 : 0; print "" }'
+    done
+    echo; echo "every round:"; sort $T/r | awk '{ printf "  %-11s %-7s %6s s %6s s CPU %6s pages\n", $1, $2, $3, $4, $5 }'
+}
+
+case ${1:-} in
+prepare) prepare "$2" ;;
+undo) DIR=$2; undo "$2" ;;
+entered) entered ;;
+populate) populate ;;
+compare) compare "$2" ;;
+seal)
+    m=$(volume); [ -n "$m" ] && [ -d "$m$ROOTDIR" ] || die "no root on the volume"
+    seal "$m$ROOTDIR" && cat "$m$ROOTDIR/$MARK" ;;
+arm)
+    grep -q cowftl-root /sbin/p105-nand-init || die "/sbin/p105-nand-init doesn't know about this"
+    [ "$(roottype)" = ubifs ] || die "run this on the UBIFS root"
+    [ ! -e $E/cowftl.off ] || die "not armed: $E/cowftl.off is there"
+    m=$(volume); [ -n "$m" ] || die "$DEV is not mounted"
+    [ -d "$m$ROOTDIR" ] || die "no root on the volume: populate first"
+    w=$(sealed "$m$ROOTDIR") || die "not armed: $w"
+    date > $NEXT && sync && echo "armed: the next boot tries $DEV$ROOTDIR, once" ;;
+disarm) rm -f $NEXT && sync && echo "not armed" ;;
+remove)
+    m=$(volume); [ -n "$m" ] || die "$DEV is not mounted"
+    [ "$(roottype)" = ubifs ] || die "run this on the UBIFS root"
+    rm -rf "$m$ROOTDIR" "$m$ROOTDIR.new" "$m$ROOTDIR.old" $NEXT && sync && echo "removed" ;;
+status)
+    if [ -e $NEXT ]; then echo "armed for the next boot"; else echo "not armed"; fi
+    echo "this boot runs from $(awk '$2 == "/" { a = $1; t = $3 } END { print a " (" t ")" }' /proc/mounts)"
+    [ ! -s $LOG ] || tail -n 6 $LOG ;;
+*) sed -n '3,/^export/p' "$0" | sed -n 's/^# \{0,1\}//p'; exit 2 ;;
+esac

@@ -1,0 +1,79 @@
+Stage 1 of docs/ROOT.md on the iPad, 26 Dec 2026: the output of tests/stage1-run.sh and tests/stage1-why.sh as it came
+
+=== stage1-run.sh
+STATE before at 17458.42: cpus 0, ondemand 1000000, screen 4, standby yes, battery 97%, load 0.63, slots 1024, CPU1 came up 1 times
+STATE awake at 17460.55: cpus 0-1, ondemand 1000000, screen 4, standby no, battery 97%, load 0.58, slots 1024, CPU1 came up 1 times
+3051 names, 123 MiB; 143 MiB free on the volume
+ready: /mnt/cowftl/rootfs, 124 MiB, every file compared
+populate took 44 s
+/dev/cowftl0            147768    128372      7112  95% /mnt/cowftl
+blocks: free 11 reserve 6 bad 0 ec 1..225
+comp: pages 4245 secs 28046 raw 114876416 B -> 61636574 B | ext_log 5426 ents (31327 secs) | hot 3078 cold 1837
+erases 51 (fail 0) commits 3 gc data 2 node 0 moved 2 walk_p2l 1
+tree ok (0), 32504 keys; counts ok (0)
+STATE before compare at 17514.65: cpus 0-1, ondemand 1000000, screen 4, standby no, battery 97%, load 1.12, slots 1024, CPU1 came up 1 times
+copying it to UBIFS for the comparison...
+
+median of 3 rounds: time s, CPU s, flash pages       UBIFS                  cowftl
+boot-files                                       3.13   2.80   3562     3.75   2.41   3549   time +20%
+waybar                                           1.07   0.73    634     1.17   0.86    743   time +9%
+find-all                                         0.33   0.23    169     0.42   0.29    193   time +27%
+50-syncs                                         0.37   0.37     24     0.38   0.37     14   time +3%
+
+every round:
+  50-syncs    cowftl    0.37 s   0.37 s CPU     15 pages
+  50-syncs    cowftl    0.38 s   0.37 s CPU     14 pages
+  50-syncs    cowftl    0.39 s   0.33 s CPU     13 pages
+  50-syncs    ubifs     0.36 s   0.36 s CPU     12 pages
+  50-syncs    ubifs     0.37 s   0.37 s CPU     24 pages
+  50-syncs    ubifs     0.39 s   0.39 s CPU     31 pages
+  boot-files  cowftl    3.74 s   2.41 s CPU   3549 pages
+  boot-files  cowftl    3.75 s   2.42 s CPU   3549 pages
+  boot-files  cowftl    3.76 s   2.40 s CPU   3550 pages
+  boot-files  ubifs     3.11 s   2.78 s CPU   3562 pages
+  boot-files  ubifs     3.13 s   2.80 s CPU   3561 pages
+  boot-files  ubifs     3.15 s   2.86 s CPU   3568 pages
+  find-all    cowftl    0.39 s   0.29 s CPU    193 pages
+  find-all    cowftl    0.42 s   0.36 s CPU    193 pages
+  find-all    cowftl    0.45 s   0.29 s CPU    192 pages
+  find-all    ubifs     0.33 s   0.23 s CPU    170 pages
+  find-all    ubifs     0.33 s   0.25 s CPU    169 pages
+  find-all    ubifs     0.34 s   0.22 s CPU    169 pages
+  waybar      cowftl    1.14 s   0.83 s CPU    743 pages
+  waybar      cowftl    1.17 s   0.86 s CPU    743 pages
+  waybar      cowftl    1.20 s   0.88 s CPU    743 pages
+  waybar      ubifs     1.04 s   0.73 s CPU    634 pages
+  waybar      ubifs     1.07 s   0.72 s CPU    635 pages
+  waybar      ubifs     1.08 s   0.73 s CPU    634 pages
+compare took 49 s
+STATE end at 17563.62: cpus 0-1, ondemand 1000000, screen 4, standby no, battery 97%, load 1.59, slots 1024, CPU1 came up 1 times
+rc=0
+
+=== stage1-why.sh
+== A: clock held at 1000000 (it was free from 500000), two readers
+   lowest now 1000000
+median of 3 rounds: time s, CPU s, flash pages       UBIFS                  cowftl
+boot-files                                       3.13   2.71   3583     3.72   2.44   3549   time +19%
+waybar                                           1.05   0.75    642     1.12   0.84    744   time +7%
+find-all                                         0.32   0.23    166     0.42   0.32    194   time +31%
+50-syncs                                         0.37   0.36     24     0.37   0.35     14   time +0%
+  boot-files  cowftl    3.71 s   2.51 s CPU   3554 pages
+  boot-files  cowftl    3.72 s   2.30 s CPU   3543 pages
+  boot-files  cowftl    3.75 s   2.44 s CPU   3549 pages
+  boot-files  ubifs     3.13 s   2.66 s CPU   3582 pages
+  boot-files  ubifs     3.13 s   2.82 s CPU   3583 pages
+  boot-files  ubifs     3.19 s   2.71 s CPU   3583 pages
+== B: clock free again, ONE reader
+median of 3 rounds: time s, CPU s, flash pages       UBIFS                  cowftl
+boot-files                                       4.12   2.30   3554     4.36   2.50   3547   time +6%
+waybar                                           1.06   0.74    636     1.21   0.89    744   time +14%
+find-all                                         0.32   0.26    168     0.41   0.31    195   time +28%
+50-syncs                                         0.37   0.35     24     0.38   0.38     14   time +3%
+  boot-files  cowftl    4.31 s   2.37 s CPU   3546 pages
+  boot-files  cowftl    4.36 s   2.50 s CPU   3547 pages
+  boot-files  cowftl    4.42 s   2.60 s CPU   3548 pages
+  boot-files  ubifs     4.10 s   2.25 s CPU   3554 pages
+  boot-files  ubifs     4.12 s   2.44 s CPU   3552 pages
+  boot-files  ubifs     4.13 s   2.30 s CPU   3556 pages
+== cpus 0-1, screen 4, battery 97%
+clock limits back: 500000 to 1000000, ondemand

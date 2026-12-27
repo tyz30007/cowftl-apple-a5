@@ -1,0 +1,47 @@
+The author's iPad starting up, 24 and 26 Dec 2026.  Made by a script from the traces and kernel logs of these starts.
+"drawn" is the moment a program shows its first picture, "ready" when labwc, the compositor, starts the others.
+"list" is what boot-preload reads ahead in that start, in pages of 4 KiB.  boot-preload is not part of this repository.
+
+1. Two ordinary starts, shut down properly before.  Seconds after the kernel's start; one start each.
+   They differ in more than the file system: another kernel, another boot-preload, another list.
+
+                      UBIFS, #63, 24 Dec   cowftl, #65, 26 Dec
+root mounted                        1.30                  1.05
+labwc ready                         4.06                  3.53
+wallpaper drawn                     5.34                  4.33
+dock drawn                          6.33                  5.40
+bar drawn                           6.60                  5.44
+labwc itself                        1.74                  1.48
+list                               11794                 16308
+
+2. The starts after the power cuts of 26 Dec, root on cowftl, kernel #65.  After a power cut ext4's journal has to be read, so the root comes at
+   another time every time: "root mounted" is after the kernel's start, everything else after the root is mounted.
+
+start  root mounted  labwc ready  wallpaper    dock     bar  labwc itself      list
+    3          2.88         4.25       4.96    5.85    5.91          3.21     11794
+    4          5.14         4.16       4.95    5.84    5.77          3.15     11794
+    5          2.33         4.17       4.80    5.81    5.86          3.05     11794
+    6          2.13         3.97       4.57    5.62    5.54          2.95     11794
+    7          2.10         2.73       3.70    4.64    4.94          1.60     13110
+    8          2.75         2.76       3.70    4.83    4.90          1.53     13110
+    9          2.78         4.28       5.74    7.61    7.66          3.08  recorded
+   10          3.46         2.97       3.78    5.13    5.04          1.60     16308
+   11          2.38         2.65       3.22    4.56    4.49          1.45     16308
+   12          3.81         2.85       3.47    4.79    4.72          1.55     16308
+   13          1.94         2.72       3.50    4.40    4.70          1.57     16308
+   14          3.06         2.71       3.43    4.48    4.75          1.59     16308
+   15          2.25         2.79       3.58    4.81    4.76          1.70     16308
+
+files only (3 to 6)                         labwc 4.16 (3.97 to 4.25), wallpaper 4.87 (4.57 to 4.96), dock 5.82 (5.62 to 5.85), bar 5.81 (5.54 to 5.91)
+and the file system's own blocks (10 to 15) labwc 2.76 (2.65 to 2.97), wallpaper 3.48 (3.22 to 3.78), dock 4.68 (4.40 to 5.13), bar 4.74 (4.49 to 5.04)
+
+   Starts 1 and 2 were not traced.  In 3 to 6 boot-preload read files ahead, as with UBIFS.  In 7 and 8 it also read the file system's own
+   blocks (directories, inodes, block maps), from a trial list.  Start 9 recorded a new list and read nothing ahead: that is why it was slow.  10 to 15 used that list.
+
+3. When the root is mounted, in the four ordinary starts from cowftl that were recorded.  Seconds after the kernel's start; "replayed" is how many entries of
+   cowftl's log were read back in, because the root can't be detached at power-off.
+
+the first one, 26 Dec, #65          0.95         0 replayed
+the second, 26 Dec, #65             0.90         0 replayed
+the one in table 1, 26 Dec, #65     1.05      5107 replayed
+27 Dec, #66                         1.26     16067 replayed

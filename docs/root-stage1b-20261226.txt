@@ -1,0 +1,122 @@
+Stage 1b of docs/ROOT.md on the iPad, 26 Dec 2026: the output of tests/stage1b-drive.sh run as it came.
+Module 3a45d5da35c21f47 (commit 422d9c4), kernel #64.  The one file of the root that changed is the iPad's clock service, which saves
+the time every half hour (06:45:00, during the run); the script leaves it out now.
+
+== the PC's side (06:42:39)
+module 3a45d5da35c21f47, build id 6de2cee2a7c290ec
+
+== the iPad's side (06:42:39)
+#64 SMP PREEMPT Thu Dec 24 11:21:21 UTC 2026, up 35928.98 s, battery 97%
+  ready: nothing left over, nothing in use, screen off
+
+== how it is now, to compare with afterwards (every file of the root is hashed: two minutes) (06:42:39)
+7 files on the browser's volume, copied to here; 14655 on the root
+
+== copying (06:44:55)
+/tmp/cr/cowftl.ko 3a45d5da35c21f47
+/tmp/cr/rdtool 0a1e49f295e637c8
+/tmp/cr/cowftl-swap.sh d5145eb0dd3a1a85
+/tmp/cr/stage1-run.sh 42529b447aef486a
+/usr/local/sbin/cowftl-root 1bd0ff8024255fa2
+
+== the new module (06:44:57)
+before: loaded: build id 1a28baf7f55a593e, tree ok (0), 12684 keys; counts ok (0) 
+now:    loaded: build id 6de2cee2a7c290ec, tree ok (0), 4710 keys; counts ok (0) 
+the browser's files read the same through it
+
+== trial root and three rounds (06:44:58)
+STATE before at 36068.23: cpus 0, ondemand 1000000, screen 4, standby yes, battery 97%, load 0.97, slots 1024, CPU1 came up 1 times
+STATE awake at 36070.43: cpus 0-1, ondemand 1000000, screen 4, standby no, battery 97%, load 0.89, slots 1024, CPU1 came up 1 times
+3051 names, 123 MiB; 143 MiB free on the volume
+ready: /mnt/cowftl/rootfs, 124 MiB, every file compared
+populate took 44 s
+/dev/cowftl0            147768    128376      7108  95% /mnt/cowftl
+blocks: free 11 reserve 6 bad 0 ec 1..226
+comp: pages 4236 secs 28035 raw 114831360 B -> 61620212 B | ext_log 5385 ents (31279 secs) | hot 2080 cold 2692
+erases 52 (fail 0) commits 3 gc data 0 node 0 moved 0 walk_p2l 0
+tree ok (0), 32799 keys; counts ok (0)
+STATE before compare at 36124.85: cpus 0-1, ondemand 1000000, screen 4, standby no, battery 97%, load 1.26, slots 1024, CPU1 came up 1 times
+copying it to UBIFS for the comparison...
+
+median of 3 rounds: time s, CPU s, flash pages       UBIFS                  cowftl
+boot-files                                       3.19   2.91   3541     3.50   2.34   3552   time +10%
+boot-best                                        2.66   2.64   3524     2.37   1.74   3501   time -11%
+gather-off                                          -      -      -     3.73   2.42   3544
+waybar                                           1.05   0.78    628     1.06   0.85    731   time +1%
+waybar-ra32                                         -      -      -     1.07   0.85    819
+find-all                                         0.32   0.24    165     0.47   0.33    193   time +47%
+50-syncs                                         0.38   0.35     27     0.38   0.36     14   time +0%
+
+every round:
+  50-syncs    cowftl    0.38 s   0.35 s CPU     14 pages
+  50-syncs    cowftl    0.38 s   0.38 s CPU     17 pages
+  50-syncs    cowftl    0.39 s   0.36 s CPU     14 pages
+  50-syncs    ubifs     0.37 s   0.35 s CPU     23 pages
+  50-syncs    ubifs     0.38 s   0.35 s CPU     27 pages
+  50-syncs    ubifs     0.38 s   0.36 s CPU     27 pages
+  boot-best   cowftl    2.34 s   1.74 s CPU   3500 pages
+  boot-best   cowftl    2.37 s   1.72 s CPU   3501 pages
+  boot-best   cowftl    2.37 s   1.85 s CPU   3501 pages
+  boot-best   ubifs     2.64 s   2.64 s CPU   3524 pages
+  boot-best   ubifs     2.66 s   2.69 s CPU   3521 pages
+  boot-best   ubifs     2.69 s   2.59 s CPU   3525 pages
+  boot-files  cowftl    3.49 s   2.34 s CPU   3542 pages
+  boot-files  cowftl    3.50 s   2.33 s CPU   3552 pages
+  boot-files  cowftl    3.51 s   2.41 s CPU   3552 pages
+  boot-files  ubifs     3.16 s   2.86 s CPU   3538 pages
+  boot-files  ubifs     3.19 s   2.94 s CPU   3549 pages
+  boot-files  ubifs     3.25 s   2.91 s CPU   3541 pages
+  find-all    cowftl    0.38 s   0.30 s CPU    193 pages
+  find-all    cowftl    0.47 s   0.34 s CPU    193 pages
+  find-all    cowftl    0.48 s   0.33 s CPU    194 pages
+  find-all    ubifs     0.31 s   0.26 s CPU    165 pages
+  find-all    ubifs     0.32 s   0.24 s CPU    165 pages
+  find-all    ubifs     0.33 s   0.23 s CPU    166 pages
+  gather-off  cowftl    3.71 s   2.42 s CPU   3541 pages
+  gather-off  cowftl    3.73 s   2.43 s CPU   3549 pages
+  gather-off  cowftl    3.74 s   2.40 s CPU   3544 pages
+  waybar      cowftl    1.05 s   0.85 s CPU    740 pages
+  waybar      cowftl    1.06 s   0.82 s CPU    731 pages
+  waybar      cowftl    1.08 s   0.88 s CPU    731 pages
+  waybar      ubifs     1.04 s   0.76 s CPU    628 pages
+  waybar      ubifs     1.05 s   0.79 s CPU    628 pages
+  waybar      ubifs     1.07 s   0.78 s CPU    636 pages
+  waybar-ra32 cowftl    1.06 s   0.85 s CPU    819 pages
+  waybar-ra32 cowftl    1.07 s   0.82 s CPU    819 pages
+  waybar-ra32 cowftl    1.11 s   0.87 s CPU    828 pages
+compare took 80 s
+STATE end at 36204.72: cpus 0-1, ondemand 1000000, screen 4, standby no, battery 97%, load 2.36, slots 1024, CPU1 came up 1 times
+rc=0
+gather: batches 12801 pages 44149 requests 32941 sectors 98495 one by one again 0 (gather 1, up to 16 pages)
+
+== everything back (06:47:19)
+/tmp/cr/cowftl-swap.sh d5145eb0dd3a1a85
+before: loaded: build id 6de2cee2a7c290ec, tree ok (0), 32799 keys; counts ok (0) 
+cowftl-boot: attached (mtd=apple-nand-raw) in 0.09 s
+cowftl-boot: volume: 640f4e59 sectors 43896 ro 0 sb_seq 1108 depth 2 root 0x1034
+cowftl-boot: blocks: free 14 reserve 6 bad 0 ec 1..226
+cowftl-boot: memdelta: 0/16384 epoch 12780729 committed 12780729 log blocks 1
+cowftl-boot: replayed 0 barriers 0 scrub 0 ncache hit 0 miss 4
+cowftl-boot: mounted /dev/cowftl0 -> /mnt/cowftl (bind: /home/browser, /var/lib/p105-prefetch)
+cowftl-boot: started cowftl-guard (clean unmount + detach at power-off)
+now:    loaded: build id 1a28baf7f55a593e, tree ok (0), 36385 keys; counts ok (0) 
+removed
+standby yes, cpus 0, screen 4, slots 1024, clock from 500000
+ubi0:rootfs            7577096   1029088   6543168  14% /
+/dev/cowftl0            147768      1296    134188   1% /mnt/cowftl
+tree ok (0), 7781 keys; counts ok (0)
+blocks: free 12 reserve 6 bad 0 ec 1..226
+erases 8 (fail 0) commits 3 gc data 0 node 0 moved 0 walk_p2l 0
+
+== is it as it was? (06:47:30)
+the installed module is loaded
+the browser's volume: all 7 files the same
+14651c14651
+< 5136cebb275244e37ffaad1f96cc0c476f2405604934afb54777f75a708b58f8  /var/lib/p105-clock
+---
+> 9df36beb06c611b7ee7eb633ea4099e016bdf2c76be833ae33899a1f068c6d6e  /var/lib/p105-clock
+PROBLEM: the root's files above are not the same
+nothing bad in the kernel log
+
+GATE 1b: MISSED.  A boot's files, each its best way: cowftl 2.37 s, UBIFS 2.66 s, -11 % (needs -10 or less): yes.  waybar: 1.06 against 1.05 s (must not be slower): no
+DRIVE rc=0

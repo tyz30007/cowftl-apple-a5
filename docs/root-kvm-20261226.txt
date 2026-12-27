@@ -1,0 +1,54 @@
+The same root on UBIFS and on ext4 + cowftl, in KVM on a PC, 26 Dec 2026: the output of the test as it came.
+A copy of the iPad's root (14,329 files) on the iPad's own NAND driver, with a model of the controller behind it that keeps the flash in memory; 3,200 blocks for
+cowftl.  The test needs files that are not in this repository.
+
+What carries over to the iPad: counts, so flash pages read and programmed, and space.
+What does not: seconds and milliseconds.  They are the model's delays plus the time of a PC's processor.
+"u" is UBIFS, "c" is cowftl.  "boot reads" is the list of what a start of the iPad reads: "fault" page by page as programs do, "two" with two readers.
+
+INFO 4 lines in /proc/mtd: mtd0: 20e000000 00200000 "apple-nand";mtd1: 7e000000 00200000 "apple-nand";mtd2: 190000000 00200000 "apple-nand-raw";
+INFO cowftl: volume: 16e699e5 sectors 1432386 ro 0 sb_seq 1 depth 0 root 0xffffffff, l2p 1432386, blocks: free 3187 reserve 38 bad 0 ec 1..2
+INFO u: unpacked in 42.04 s without flash times, 39006 flash pages programmed; tar said: 0 lines
+INFO c: unpacked in 34.09 s without flash times, 41158 flash pages programmed; tar said: 0 lines
+PASS the same 14329 files on both, by hash
+PASS and they are the backup's
+INFO logical size: 757.7 MiB of data, 791.9 MiB in 4 KiB blocks
+INFO UBIFS: 568.8 MiB used
+INFO ext4:  801.2 of 5421.5 MiB used
+INFO cowftl: blocks: free 2865 reserve 38 bad 0 ec 1..2
+INFO cowftl: comp: pages 18447 secs 121098 raw 496017408 B -> 272111114 B | ext_log 29565 ents (201870 secs) | hot 9734 cold 79583
+INFO attach at this size, as in a boot: 46 flash reads, 0.25 s here; ext4 mount: 47 reads, 0.18 s
+INFO and once the blocks are known: 52 flash reads
+INFO check: tree ok (0), 209594 keys; counts ok (0) 
+INFO geometry: page 16384 ppb 128 blocks 3200 sector 4096 (spp 4); volume: 16e699e5 sectors 1432386 ro 0 sb_seq 19 depth 2 root 0x2aa08
+PASS tree and accounting
+INFO boot reads, fault, UBIFS: 4352 flash reads, 5.34 s for 11793 pages in 974 pieces (1 files gone)
+INFO boot reads, fault, cowftl: 4141 flash reads, 5.02 s for 11793 pages in 974 pieces (1 files gone)
+INFO boot reads, two, UBIFS: 4322 flash reads, 3.58 s for 11793 pages in 974 pieces (1 files gone)
+INFO boot reads, two, cowftl: 4016 flash reads, 3.84 s for 11793 pages in 974 pieces (1 files gone)
+INFO boot reads, fault, UBIFS: 4342 flash reads, 4.95 s for 11793 pages in 974 pieces (1 files gone)
+INFO boot reads, fault, cowftl: 4141 flash reads, 4.95 s for 11793 pages in 974 pieces (1 files gone)
+INFO boot reads, two, UBIFS: 4321 flash reads, 3.59 s for 11793 pages in 974 pieces (1 files gone)
+INFO boot reads, two, cowftl: 4013 flash reads, 3.85 s for 11793 pages in 974 pieces (1 files gone)
+INFO find + stat of 18786 names, UBIFS: 1166 flash reads, 2.38 s
+INFO find + stat of 18787 names, cowftl: 860 flash reads, 2.33 s
+INFO UBIFS new 4 KiB file + fsync: 3.49 ms median, 4.50 p95
+INFO UBIFS 4 KiB append + fdatasync: 3.49 ms median, 5.46 p95
+INFO UBIFS: 812 flash pages programmed for the 400
+INFO cowftl new 4 KiB file + fsync: 5.47 ms median, 7.95 p95
+INFO cowftl 4 KiB append + fdatasync: 5.18 ms median, 11.41 p95
+INFO cowftl: 1497 flash pages programmed for the 400
+INFO UBIFS: unpacked 1325 small files (30 MiB) in 2.76 s, 1223 pages programmed, 2 erases
+INFO cowftl: unpacked 1325 small files (30 MiB) in 2.21 s, 1337 pages programmed, 9 erases
+INFO blocks: free 2840 reserve 38 bad 0 ec 1..2
+INFO user: reads 69361 writes 12325 trims 0 flushes 418
+INFO prog: data 2390 gc 0 node 20 log 407 super 6 ec 6 sum 16 fail 0
+INFO inline: log pages 401 (comp 399) sectors 2780, commit moves 650 pages (inline_flush 1)
+INFO comp: pages 1472 secs 8467 raw 34680832 B -> 16365278 B | ext_log 1723 ents (9402 secs) | hot 3275 cold 581
+INFO erases 28 (fail 0) commits 6 gc data 0 node 0 moved 0 walk_p2l 0
+INFO replayed 0 barriers 0 scrub 0 ncache hit 5729529 miss 86 late gc 0
+INFO kernel memory: Slab: 90760 kB VmallocUsed: 1800176 kB ; cowftl module 266240 bytes
+INFO metadata pages on the volume: {'super': 9, 'log': 415, 'ec': 25, 'vnode': 82, 'node': 21}
+PASS 0 NAND rule violations (0)
+PASS kernel log clean
+SUMMARY rootcmp pass=5 fail=0
