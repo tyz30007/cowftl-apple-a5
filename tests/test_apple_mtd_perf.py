@@ -12,14 +12,17 @@ apple_mtd.c and models:
   3. Parallel dual-bus NAND reset in ppn_bringup() (1 x 50 ms vs 2 x 50 ms).
   4. Combined boot-time model validated against live iPad #51fi dmesg timings.
 """
+import os
 import re
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-APPLE_MTD_SRC = Path("/home/malc/ipad-mini1/stage4/real-slim/drivers/mtd/nand/apple/apple_mtd.c")
-APPLE_PPN_SRC = Path("/home/malc/ipad-mini1/stage4/real-slim/drivers/mtd/nand/apple/apple_ppn.c")
+# KTREE= the kernel tree the iPad's kernel was built from; the default is the Makefile's ARMKDIR
+KTREE = Path(os.environ.get("KTREE", Path.home() / "ipad-mini1/stage4/real-slim"))
+APPLE_MTD_SRC = KTREE / "drivers/mtd/nand/apple/apple_mtd.c"
+APPLE_PPN_SRC = KTREE / "drivers/mtd/nand/apple/apple_ppn.c"
 
 
 def extract_fn(text: str, name: str) -> str:
