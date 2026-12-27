@@ -5,15 +5,24 @@
 # Run in the background at every boot by the kernel image's stage2
 # (ipad/p105-stage2-cowftl-hook.patch, in the initramfs from kernel #50) as
 # /usr/local/sbin/cowftl-boot, logging to /tmp/cowftl-boot.log. Installed by
-# ipad/install-ipad.sh. It only loads the module (the volume shows up as
-# /dev/cowftl0); it mounts nothing.
+# ipad/install-ipad.sh.
 #
-# It does nothing, and says why, when:
+# What it does depends on where the root is:
+#   - "/" is on /dev/cowftl0 (kernel #65 on, docs/ROOT.md): stage 1 has
+#     loaded the module and mounted the volume, and noted this boot in
+#     /etc/cascadia/root.tries. This deletes that file once the system is up.
+#     Three boots in a row that don't get there, and stage 1 takes the spare
+#     root instead;
+#   - the spare root (/etc/cascadia/spare-root): the volume holds the main
+#     root, it is left alone. `other-root` gets at it;
+#   - neither: it loads the module and mounts the volume for the browser.
+#
+# In the last case it does nothing, and says why, when:
 #   - /etc/cascadia/cowftl.off exists (e.g. for power-loss rounds, whose
 #     verify must do the first attach after a cut itself);
 #   - the kernel has no "apple-nand-raw" (booted without apple_ftl.mtd_raw=N);
-#   - the running kernel is not the one the module was installed for
-#     (uname -v differs from cowftl.kernel next to the module: rebuild);
+#   - the running kernel is not one the module was installed for
+#     (uname -v is no line of cowftl.kernel next to the module: rebuild);
 #   - cowftl is already loaded.
 # The module itself refuses the UBI root and the boot slot, and never
 # formats: a raw part without a cowftl volume just fails the attach.
@@ -29,6 +38,46 @@ OPTS="mtd=apple-nand-raw"
 
 say() { echo "cowftl-boot: $*"; [ -w /dev/kmsg ] && [ -z "$R" ] && echo "cowftl-boot: $*" > /dev/kmsg; }
 
+# Post-boot low-priority desktop pre-warm into free RAM (after labwc settles)
+prewarm() {
+    [ -x "$R/usr/local/bin/p105-prefetchd" ] || return 0
+    (
+        sleep 5
+        for app in /usr/bin/fuzzel /usr/bin/foot /usr/bin/pcmanfm /usr/bin/badwolf /usr/bin/waybar; do
+            [ -x "$app" ] && nice -n 19 "$R/usr/local/bin/p105-prefetchd" --warm "$app" >/dev/null 2>&1 || true
+        done
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+# The desktop has its bar; on a root without a desktop, ssh is there. (Not
+# pgrep -x: BusyBox's compares the path a program was started with.)
+is_up() {
+    if [ -x "$R/usr/local/bin/desktop-labwc" ] && [ ! -e "$R/etc/cascadia/desktop-boot-off" ]; then
+        pidof labwc && pidof waybar
+    else
+        pidof dropbear
+    fi >/dev/null 2>&1
+}
+
+if [ "$(awk '$2 == "/" { d = $1 } END { print d }' "$R/proc/mounts" 2>/dev/null)" = /dev/cowftl0 ]; then
+    tries=$R/etc/cascadia/root.tries n=0
+    while [ $n -lt "${COWFTL_UP_SECS:-600}" ]; do
+        if is_up && sleep 3 && is_up; then
+            rm -f "$tries"
+            sync "${tries%/*}"
+            say "the root is on cowftl, and the system is up ($(cut -d' ' -f1 "$R/proc/uptime") s)"
+            prewarm
+            exit 0
+        fi
+        sleep 1; n=$((n + 1))
+    done
+    say "the root is on cowftl, but the system did not come up: this boot stays in $tries"
+    exit 1
+fi
+if [ -e "$R/etc/cascadia/spare-root" ]; then
+    say "this is the spare root ($(cat "$R/dev/.p105-spare" 2>/dev/null || echo "the kernel asks for it")): the main one is on cowftl, see other-root"
+    exit 0
+fi
 if [ -e "$R/etc/cascadia/cowftl.off" ]; then
     say "off ($R/etc/cascadia/cowftl.off): not loading"; exit 0
 fi
@@ -38,7 +87,7 @@ fi
 if [ ! -f "$KO" ]; then
     say "$KO missing: not loading"; exit 0
 fi
-if [ "$(cat "$DIR/cowftl.kernel" 2>/dev/null)" != "$KVER" ]; then
+if ! grep -qxF -- "$KVER" "$DIR/cowftl.kernel" 2>/dev/null; then
     say "installed for kernel '$(cat "$DIR/cowftl.kernel" 2>/dev/null)', running '$KVER': rebuild and reinstall; not loading"
     exit 0
 fi
@@ -87,15 +136,7 @@ if insmod "$KO" $OPTS; then
                 done < /mnt/cowftl/hotlibs/manifest.txt
                 [ "$hl_cnt" -gt 0 ] && say "bind-mounted $hl_cnt hotlibs from twin-bus cowftl"
             fi
-            # Post-boot low-priority desktop pre-warm into free RAM (after labwc settles)
-            if [ -x /usr/local/bin/p105-prefetchd ]; then
-                (
-                    sleep 5
-                    for app in /usr/bin/fuzzel /usr/bin/foot /usr/bin/pcmanfm /usr/bin/badwolf /usr/bin/waybar; do
-                        [ -x "$app" ] && nice -n 19 /usr/local/bin/p105-prefetchd --warm "$app" >/dev/null 2>&1 || true
-                    done
-                ) </dev/null >/dev/null 2>&1 &
-            fi
+            prewarm
         fi
     fi
     exit 0

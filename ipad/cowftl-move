@@ -1,0 +1,207 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# cowftl-move - the iPad's flash split anew: the main root on cowftl, a spare one on UBIFS. This is the iPad's half of
+# ipad/move-root.sh, which sends it into the RAM root of a kernel that knows both (#65 on) and has it do one step after
+# the other. It is never installed. Steps:
+#
+#   state                       what the flash holds; changes nothing
+#   open-old                    the root as it is, read-only, under /mnt/old: opened the way the Pico's backup loader does
+#   wipe yes-erase-everything   the new split, and every block of cowftl's part erased. The old root is gone
+#   new-main, new-spare         the two file systems, empty, under /mnt/main and /mnt/spare
+#   reopen [rw]                 both again, from the flash and not from memory
+#   arm DIR < TAR               sbin/p105-nand-init.new comes with the tar and gets its name: from now on this root can start.
+#                               Until then stage 1 passes it by, however full it is
+#   list DIR, hash DIR          what the PC compares
+#   close                       everything unmounted and detached, the driver's settings as the kernel started
+#   as-loader                   the spare root as the backup loader will see it: its /boot has to be right
+#   as-boot                     both roots, one after the other, as stage 1 will open them
+#
+# Everything here can be done again from "wipe" on, after a power cut too: the boot slot isn't touched, and a kernel that
+# finds neither root ends in its RAM root.
+# MOVE_RAW=3584: blocks for cowftl, the kernel's apple_ftl.mtd_raw. MOVE_SPARE=400: fewer than that for the spare root is an error.
+# How it was tested: docs/ROOT.md.
+T=${MOVE_TOOLS:-/tmp/move}
+export PATH=$T/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+export LD_LIBRARY_PATH=$T/lib
+NEW=${MOVE_RAW:-3584}
+KO=${MOVE_KO:-/lib/cowftl.ko}
+F=/sys/module/apple_ftl/parameters
+P=/sys/module/apple_ppn/parameters
+PPN=/sys/bus/platform/devices/31200000.ppn
+say() { echo "cowftl-move: $*"; }
+die() { echo "cowftl-move: STOP: $*" >&2; exit 1; }
+
+# the part comes last where a kernel shows the undivided flash under the same name
+mtd() { sed -n "s|^\(mtd[0-9]*\):.* \"$1\"\$|/dev/\1|p" /proc/mtd | tail -n 1; }
+blocks() {
+    # shellcheck disable=SC2046 # mtdN: SIZE ERASESIZE "NAME"
+    set -- $(grep " \"$1\"\$" /proc/mtd | tail -n 1)
+    if [ $# = 4 ]; then echo $((0x$2 / 0x$3)); else echo 0; fi
+}
+mounted() { grep -qE "^(/dev/cowftl0|ubi[0-9]*[:_][^ ]*) " /proc/mounts; }
+attached() { mounted || grep -q '^cowftl ' /proc/modules || [ -e /sys/class/ubi/ubi0 ]; }
+
+attach() {      # RAW WRITABLE(0|1)
+    ! attached || die "something of the flash is in use: close"
+    [ "$(cat $F/mtd)" = 0 ] || echo 0 > $F/mtd || die "the flash can't be detached"
+    echo "$2" > $F/mtd_write && echo "$1" > $F/mtd_raw || die "the driver doesn't take mtd_write=$2 mtd_raw=$1"
+    [ ! -w $P/hold_probe ] || echo 0 > $P/hold_probe
+    [ ! -d $PPN ] || [ -L $PPN/driver ] || echo "${PPN##*/}" > /sys/bus/platform/drivers/apple-ppn/bind || die "the controller doesn't start"
+    echo 1 > $F/mtd || die "the flash doesn't come up (dmesg)"
+    n=0
+    while [ ! -c "$(mtd apple-nand)" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    [ -c "$(mtd apple-nand)" ] || die "no apple-nand"
+    [ "$(blocks apple-nand-raw)" = "$1" ] || die "cowftl's part has $(blocks apple-nand-raw) blocks, not $1"
+}
+cow_on() {      # [format]
+    insmod "$KO" mtd=apple-nand-raw ${1:+format=apple-nand-raw} || return 1
+    n=0
+    while [ ! -b /dev/cowftl0 ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    [ -b /dev/cowftl0 ]
+}
+ubi_on() { ubiattach -p "$(mtd apple-nand)" > /dev/null; }
+close() {
+    cd /
+    for d in /mnt/old /mnt/main /mnt/spare; do ! grep -q " $d " /proc/mounts || umount $d || die "$d is in use"; done
+    n=0
+    while grep -q '^cowftl ' /proc/modules; do
+        rmmod cowftl 2>/dev/null || sleep 0.2
+        n=$((n + 1)); [ $n -lt 50 ] || die "cowftl can't be unloaded"
+    done
+    [ ! -e /sys/class/ubi/ubi0 ] || ubidetach -d 0 > /dev/null || die "UBI can't be detached"
+    [ "$(cat $F/mtd)" = 0 ] || echo 0 > $F/mtd || die "the flash can't be detached"
+    echo 1 > $F/mtd_write
+    echo "$NEW" > $F/mtd_raw
+}
+in_ram() {
+    case "$(awk '$2 == "/" { t = $3 } END { print t }' /proc/mounts)" in
+    rootfs | tmpfs | ramfs) ;;
+    *) die "this system runs from the flash; it takes the RAM root of the new kernel" ;;
+    esac
+}
+for l in "$T"/lib/ld-musl-*; do [ ! -e "$l" ] || [ -e "/lib/${l##*/}" ] || cp "$l" /lib/; done
+[ ! -e $T/mke2fs.conf ] || export MKE2FS_CONFIG=$T/mke2fs.conf
+in_ram
+mkdir -p /mnt/old /mnt/main /mnt/spare
+
+case "${1:-}" in
+state)
+    [ -e $F/mtd_raw ] || die "this kernel can't split the flash"
+    [ -s "$KO" ] || die "no $KO in this kernel's RAM disk"
+    say "$(uname -v)"
+    say "kernel's split: $(tr ' ' '\n' < /proc/cmdline | sed -n 's/^apple_ftl.mtd_raw=//p') blocks for cowftl, wanted $NEW"
+    if attached; then say "in use now: $(awk '/^(\/dev\/cowftl0|ubi)/ { printf "%s ", $2 }' /proc/mounts)"; exit 0; fi
+    attach 0 0
+    all=$(blocks apple-nand) raw=$(mtd apple-nand)
+    # UBI writes this at the start of every block it has
+    has() { [ "$(dd if="$raw" bs=4 skip=$(($1 * 524288)) count=1 2>/dev/null)" = 'UBI#' ]; }
+    f=$((all - NEW)) u=0
+    for b in 0 1 2 3; do ! has $((f + b)) || u=$((u + 1)); done
+    if [ $u -gt 0 ]; then
+        say "flash: $all blocks, all of it UBI's: not moved yet"
+    elif has 0 || has 1 || has 2; then
+        say "flash: $all blocks, the first $f UBI's, and cowftl's part behind them: moved, or about to be"
+    else
+        say "flash: $all blocks, no UBI in it"
+    fi
+    close
+    ;;
+open-old)
+    attach 0 0
+    ubi_on || { close; die "UBI doesn't attach"; }
+    [ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ] || { close; die "UBI isn't read-only"; }
+    mount -t ubifs -o ro,chk_data_crc ubi0:rootfs /mnt/old || { close; die "no root there"; }
+    if [ -e /mnt/old/etc/cascadia/spare-root ]; then close; die "this is a spare root: the flash is split already"; fi
+    say "the old root, read-only: $(df -m /mnt/old | awk 'END { print $3 }') MiB used"
+    ;;
+wipe)
+    [ "${2:-}" = yes-erase-everything ] || die "wipe erases the iPad's root"
+    attach "$NEW" 1
+    [ "$(blocks apple-nand)" -ge "${MOVE_SPARE:-400}" ] || die "only $(blocks apple-nand) blocks for the spare root"
+    say "erasing $NEW blocks"
+    flash_erase -q "$(mtd apple-nand-raw)" 0 0 > /tmp/erase.log 2>&1 || { tail -n 5 /tmp/erase.log; die "erasing failed"; }
+    say "erased; $(blocks apple-nand) blocks are left for the spare root"
+    ;;
+new-main)
+    [ "$(blocks apple-nand-raw)" = "$NEW" ] || die "wipe comes first"
+    cow_on format || die "cowftl can't make its volume (dmesg)"
+    # nothing was ever written to this volume, so all of it reads as zeroes: nothing to clear, now or in the background later
+    mke2fs -t ext4 -q -F -L cowroot -e remount-ro -m 1 -i 32768 -E assume_storage_prezeroed=1,nodiscard /dev/cowftl0 || die "mke2fs"
+    mount -t ext4 -o rw,noatime,discard /dev/cowftl0 /mnt/main || die "ext4 can't be mounted"
+    say "main root, empty: $(df -m /mnt/main | awk 'END { print $2 }') MiB"
+    ;;
+new-spare)
+    [ "$(blocks apple-nand-raw)" = "$NEW" ] || die "wipe comes first"
+    dev=$(mtd apple-nand)
+    ubiformat -y -q "$dev" > /tmp/ubiformat.log 2>&1 || { tail -n 5 /tmp/ubiformat.log; die "ubiformat"; }
+    ubi_on || die "UBI doesn't attach"
+    ubimkvol /dev/ubi0 -N rootfs -m > /dev/null || die "ubimkvol"
+    n=0
+    while [ ! -c /dev/ubi0_0 ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    # -c: it could grow over the whole flash again (docs/ROOT.md, the way back)
+    mkfs.ubifs -c $((NEW + $(blocks apple-nand))) -x lzo /dev/ubi0_0 || die "mkfs.ubifs"
+    mount -t ubifs -o rw,noatime,compr=lzo,chk_data_crc ubi0:rootfs /mnt/spare || die "UBIFS can't be mounted"
+    say "spare root, empty: $(df -m /mnt/spare | awk 'END { print $2 }') MiB"
+    ;;
+reopen)
+    attach "$NEW" 1
+    cow_on && mount -t ext4 -o "${2:-ro},noatime" /dev/cowftl0 /mnt/main || die "the main root can't be opened"
+    ubi_on && mount -t ubifs -o "${2:-ro},noatime,compr=lzo,chk_data_crc" ubi0:rootfs /mnt/spare || die "the spare root can't be opened"
+    ;;
+arm)
+    cd "${2:?DIR}" && [ ! -e sbin/p105-nand-init ] && tar -xf - --numeric-owner && [ -x sbin/p105-nand-init.new ] && sync &&
+        mv sbin/p105-nand-init.new sbin/p105-nand-init && sync || die "$2 can't be made ready to start"
+    say "$2 can start"
+    ;;
+list)
+    cd "${2:?DIR}" && find . -xdev -exec stat -c '%F|%a|%u|%g|%s|%h|%Y|%i|%n|%N' {} +
+    ;;
+hash)
+    cd "${2:?DIR}" && find . -xdev -type f -exec sha256sum {} +
+    ;;
+close)
+    close
+    say "closed"
+    ;;
+as-loader)
+    attach 0 0
+    ubi_on || { close; die "UBI doesn't attach to the whole flash"; }
+    [ "$(cat /sys/class/ubi/ubi0/ro_mode)" = 1 ] || { close; die "UBI isn't read-only"; }
+    mount -t ubifs -o ro ubi0:rootfs /mnt/old || { close; die "the backup loader wouldn't find a root"; }
+    e=
+    (cd /mnt/old/boot && sha256sum -c SHA256SUMS) || e="its /boot is damaged"
+    grep -q "apple_ftl.mtd_raw=$NEW " /mnt/old/boot/cmdline || e="its kernel would split the flash differently: UBI would erase the main root"
+    grep -q ' root=ubi0:rootfs ' /mnt/old/boot/cmdline || e="its kernel wouldn't take the spare root"
+    [ -e /mnt/old/etc/cascadia/spare-root ] || e="it isn't marked as the spare root"
+    close
+    [ -z "$e" ] || die "$e"
+    say "as the backup loader sees it: right"
+    ;;
+as-boot)
+    attach "$NEW" 1
+    cow_on || { close; die "cowftl finds no volume"; }
+    mount -t ext4 -o rw,noatime,discard /dev/cowftl0 /mnt/main || { close; die "no ext4 on cowftl0"; }
+    [ -d /sys/kernel/debug/cowftl ] || mount -t debugfs none /sys/kernel/debug
+    e=
+    [ "$(cat /sys/fs/ext4/cowftl0/errors_count)" = 0 ] || e="ext4 has noted errors"
+    [ -x /mnt/main/sbin/p105-nand-init ] || e="no p105-nand-init"
+    for f in root.tries root.spare spare-root; do [ ! -e /mnt/main/etc/cascadia/$f ] || e="there is a $f in the main root"; done
+    c=$(tr '\n' ' ' < /sys/kernel/debug/cowftl/check)
+    case "$c" in *"tree ok (0)"*"counts ok (0)"*) ;; *) e="cowftl's check: $c" ;; esac
+    umount /mnt/main || die "the main root can't be closed"
+    e2fsck -fn /dev/cowftl0 > /tmp/e2fsck.log 2>&1 || e="e2fsck: $(tail -n 3 /tmp/e2fsck.log | tr '\n' ' ')"
+    rmmod cowftl || die "cowftl can't be unloaded"
+    [ -z "$e" ] || { close; die "$e"; }
+    say "the main root as stage 1 sees it: right ($c)"
+    ubi_on || { close; die "UBI doesn't attach"; }
+    mount -t ubifs -o rw,noatime,compr=lzo,chk_data_crc ubi0:rootfs /mnt/spare || { close; die "no spare root"; }
+    [ -x /mnt/spare/sbin/p105-nand-init ] || e="no p105-nand-init in the spare root"
+    close
+    [ -z "$e" ] || die "$e"
+    say "the spare root as stage 1 sees it: right"
+    ;;
+*)
+    sed -n 's/^#   \([a-z].*\)/\1/p' "$0"
+    exit 2
+    ;;
+esac

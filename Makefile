@@ -143,6 +143,7 @@ mutate:
 test-harness:
 	./tests/pl_harness_test.sh
 	./tests/boot_hook_test.sh
+	./tests/other_root_test.sh
 
 clean:
 	rm -rf $(BUILD)

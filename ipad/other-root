@@ -1,0 +1,120 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# other-root - the iPad's flash holds two systems: the main one, ext4 on cowftl
+# (/dev/cowftl0), and a spare one on UBIFS (ubi0:rootfs). Stage 1 (kernel #65
+# on) starts the main one. It takes the spare one when the main one can't be
+# had, when ext4 has found errors in it, or when three starts in a row didn't
+# reach the desktop. This says which one runs, and gets at the other one.
+#
+#   other-root              what runs, why, and what the next start takes
+#   other-root spare        next start: the spare system, once
+#   other-root main         next start: the main system, failed starts forgotten
+#   other-root mount [rw]   the other system's files under /mnt/other,
+#                           read-only unless rw
+#   other-root umount
+#   other-root check        look the main system's file system over. Repairs
+#                           nothing: never let e2fsck -y at a cowftl volume,
+#                           it writes zeroes over what it can't read
+#
+# The spare system's /boot is what the Pico's backup loader starts.
+# Paths can be moved for tests: OTHER_ROOT (default /).
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+R=${OTHER_ROOT:-}
+F=$R/etc/cascadia
+M=$R/mnt/other
+die() { echo "other-root: $*" >&2; exit 1; }
+
+case "$(awk '$2 == "/" { d = $1 } END { print d }' "$R/proc/mounts")" in
+/dev/cowftl0) here=main ;;
+ubi0:rootfs) [ -e "$F/spare-root" ] && here=spare || die "there is only one system on this flash" ;;
+*) die "neither of the two systems runs" ;;
+esac
+mounted() { awk -v m="$M" '$2 == m { f = 1 } END { exit !f }' "$R/proc/mounts"; }
+# (a kernel that shows the undivided flash as well has its name twice: the part comes last)
+mtd() { sed -n "s|^\\(mtd[0-9]*\\):.* \"$1\"\$|/dev/\\1|p" "$R/proc/mtd" | tail -n 1; }
+
+# the other system's device, there or not
+attach() {
+    if [ $here = main ]; then
+        [ -e "$R/sys/class/ubi/ubi0" ] || ubiattach -p "$(mtd apple-nand)" >/dev/null || die "UBI doesn't attach (dmesg)"
+    else
+        [ -e "$R/sys/block/cowftl0" ] || insmod "$R/lib/modules/$(uname -r)/extra/cowftl.ko" mtd=apple-nand-raw ||
+            die "cowftl doesn't attach (dmesg)"
+        n=0; while [ ! -e "$R/sys/block/cowftl0" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    fi
+}
+detach() {
+    if [ $here = main ]; then ubidetach -p "$(mtd apple-nand)" >/dev/null; else rmmod cowftl; fi
+}
+do_mount() {    # ro|rw
+    mounted && die "$M is mounted already: other-root umount"
+    attach
+    mkdir -p "$M"
+    if [ $here = main ]; then
+        mount -t ubifs -o "$1,noatime,compr=lzo,chk_data_crc" ubi0:rootfs "$M"
+    else
+        mount -t ext4 -o "$1,noatime" /dev/cowftl0 "$M"
+    fi || { detach; die "it can't be mounted (dmesg)"; }
+}
+do_umount() { umount "$M" && detach; }
+[ $here = main ] && other=spare || other=main
+
+case "${1:-}" in
+"")
+    if [ $here = main ]; then
+        echo "The main system runs: ext4 on cowftl."
+        [ ! -e "$F/root.tries" ] || echo "Starts that didn't reach the desktop, this one included until it does: $(grep -c '' "$F/root.tries")"
+        if [ -e "$F/root.spare" ]; then echo "Next start: the spare system, once."; else echo "Next start: the main system."; fi
+    else
+        echo "The SPARE system runs: UBIFS. What was changed on the main system since it was installed is not here."
+        echo "Why: $(cat "$R/dev/.p105-spare" 2>/dev/null || echo "the kernel's command line asks for it (the backup loader?)")."
+        echo "Next start: the main system, if it can be had."
+        echo "  other-root main     when the failed starts are to be forgotten"
+        echo "  other-root check    to look the main system over"
+        echo "  other-root mount    to get at its files"
+    fi
+    ;;
+spare)
+    [ $here = main ] || die "this is the spare system"
+    : > "$F/root.spare" && sync "$F/root.spare" "$F" && echo "Next start: the spare system, once."
+    ;;
+main)
+    if [ $here = main ]; then
+        rm -f "$F/root.spare" "$F/root.tries" && sync "$F"
+    else
+        do_mount rw
+        rm -f "$M/etc/cascadia/root.spare" "$M/etc/cascadia/root.tries"
+        do_umount || die "the main system is still mounted"
+    fi
+    echo "Next start: the main system."
+    ;;
+mount)
+    case "${2:-ro}" in ro | rw) ;; *) die "mount [rw]" ;; esac
+    do_mount "${2:-ro}"
+    echo "The $other system is under $M (${2:-ro})."
+    ;;
+umount)
+    mounted || die "nothing is mounted on $M"
+    do_umount
+    ;;
+check)
+    if [ $here = main ]; then
+        echo "cowftl: $(tr '\n' ' ' < "$R/sys/kernel/debug/cowftl/check")"
+        echo "ext4: $(cat "$R/sys/fs/ext4/cowftl0/errors_count") errors noticed so far. For more, start the spare system (other-root spare) and check from there."
+        exit 0
+    fi
+    mounted && die "$M is mounted: other-root umount"
+    do_mount rw         # so that the journal is played back: e2fsck -n would skip it and complain
+    echo "cowftl: $(tr '\n' ' ' < "$R/sys/kernel/debug/cowftl/check")"
+    umount "$M"
+    e2fsck -fn /dev/cowftl0
+    rc=$?
+    detach
+    if [ $rc = 0 ]; then echo "Nothing wrong found."; else echo "e2fsck found something (exit $rc). Nothing was changed."; fi
+    exit $rc
+    ;;
+*)
+    sed -n 's/^#   \(other-root.*\)/\1/p' "$0"
+    exit 2
+    ;;
+esac

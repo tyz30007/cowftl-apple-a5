@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+# ubifs-grow - the last step of the way back from cowftl to UBIFS alone
+# (docs/ROOT.md, "The way back"): the root gets the blocks that were
+# cowftl's.  To be run on the iPad, once the flash is split the old way and the
+# former spare root runs on it.
+#
+# A UBI volume can't grow while it is mounted, and the root always is.  So a
+# second volume takes everything that is free, gets a copy of the root, and
+# then the root's name: from the next start on it is the root.
+#
+#   ubifs-grow          make it, fill it, compare every file, change the names
+#   ubifs-grow undo     change them back, before or after that start
+#   ubifs-grow clean    after that start: the old volume goes
+export PATH=/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+U=/sys/class/ubi
+die() { echo "ubifs-grow: $*" >&2; exit 1; }
+vol() { for v in $U/ubi0_*; do [ "$(cat "$v/name" 2>/dev/null)" = "$1" ] && echo "${v##*/}"; done; }
+[ "$(awk '$2 == "/" { d = $1 } END { print d }' /proc/mounts)" = ubi0:rootfs ] || die "the root isn't ubi0:rootfs"
+
+case "${1:-}" in
+'')
+    [ -z "$(vol old)" ] || die "there is a volume 'old': restart, then ubifs-grow clean"
+    [ ! -e /dev/cowftl0 ] || die "cowftl still has its part of the flash"
+    [ -z "$(vol new)" ] || ubirmvol /dev/ubi0 -N new || exit 1      # from an attempt that was broken off
+    free=$(cat $U/ubi0/avail_eraseblocks) has=$(cat "$U/$(vol rootfs)/reserved_ebs")
+    [ "$free" -gt "$has" ] || die "$free blocks are free, the root has $has: nothing to gain"
+    ubimkvol /dev/ubi0 -N new -m > /dev/null || die "ubimkvol"
+    n=0; while [ ! -c "/dev/$(vol new)" ] && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    mkfs.ubifs -x lzo "/dev/$(vol new)" || die "mkfs.ubifs"
+    a=/mnt/rootfs-old b=/mnt/rootfs-new; mkdir -p $a $b
+    # a bind mount has only the root itself, nothing of what is mounted on it
+    mount --bind / $a && mount -t ubifs -o noatime,compr=lzo,chk_data_crc ubi0:new $b || die "mount"
+    echo "copying $(df -m $a | awk 'END { print $3 }') MiB"
+    cp -a $a/. $b/ && sync || die "the copy failed; the old root is as it was"
+    # what the running system writes meanwhile may differ
+    (cd $a && find . -type f ! -path './var/*' ! -path './root/.*' -exec sha256sum {} +) > /tmp/grow.sums
+    (cd $b && sha256sum -c -s /tmp/grow.sums) || die "the copy isn't the same; the old root is as it was"
+    rm -f $b/etc/cascadia/spare-root
+    umount $b && umount $a && rmdir $a $b
+    ubirename /dev/ubi0 rootfs old new rootfs || die "ubirename; the old root is as it was"
+    echo "$(wc -l < /tmp/grow.sums) files the same.  From the next start on the root has $free blocks instead of $has; then: ubifs-grow clean"
+    ;;
+undo)
+    [ -n "$(vol old)" ] || die "no volume 'old'"
+    ubirename /dev/ubi0 rootfs new old rootfs && echo "the old root starts next"
+    ;;
+clean)
+    [ -n "$(vol old)" ] || die "no volume 'old'"
+    ubirmvol /dev/ubi0 -N old || die "it is still the running root: restart first"
+    echo "done: $(df -m / | awk 'END { print $2 }') MiB"
+    ;;
+*)
+    sed -n 's/^#   \(ubifs-grow.*\)/\1/p' "$0"
+    exit 2
+    ;;
+esac

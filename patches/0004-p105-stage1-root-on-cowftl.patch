@@ -1,0 +1,565 @@
+From c38d6d08041051854b48bfc8e804823a8f43c0bc Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:43:09 +1100
+Subject: [PATCH] a5 stage 1: a root on cowftl, with the UBIFS one as its spare
+
+root=/dev/cowftl0 loads /lib/cowftl.ko from the RAM disk and mounts ext4 from
+it.  The UBIFS root is taken instead, in the same start, when that can't be the
+root: no module, no volume, no ext4, errors noted in it, no p105-nand-init; when
+it is asked for (/etc/cascadia/root.spare, once); and when three starts in a row
+didn't get as far as the desktop.  Every start leaves a line in root.tries, and
+cowftl-boot deletes the file once the desktop is up.  /dev/.p105-spare says why.
+
+UBI isn't attached to a flash that is split differently from what
+apple_ftl.mtd_raw= says: its blocks in the raw part give that away.  UBI on a
+piece of its blocks doesn't find its volume, and may write while it looks.
+
+Also here, because it is the script as the author's iPad runs it: it starts
+boot-preload and seedrng if they are installed.  Neither is part of this series,
+and without them nothing changes.
+
+Test: devices/a5/tests/test-p105-nand-root.sh, 80 checks, on a PC.
+---
+ devices/a5/initramfs/sbin/p105-nand-root | 180 +++++++++++++++--
+ devices/a5/tests/test-p105-nand-root.sh  | 241 ++++++++++++++++++++++-
+ 2 files changed, 396 insertions(+), 25 deletions(-)
+
+diff --git a/devices/a5/initramfs/sbin/p105-nand-root b/devices/a5/initramfs/sbin/p105-nand-root
+index 49ba0d7..7a1f569 100755
+--- a/devices/a5/initramfs/sbin/p105-nand-root
++++ b/devices/a5/initramfs/sbin/p105-nand-root
+@@ -1,7 +1,10 @@
+ #!/bin/sh
+-# Sourced by stage 1 after USB networking, when the command line says
+-# root=/dev/ftl0p2.  The NAND root is the LwVM volume "Linux".
++# Sourced by stage 1 after USB networking, when the command line names a root
++# on the NAND: /dev/ftl0p2, the LwVM volume "Linux" (below); ubi0:rootfs, UBIFS
++# on the NAND without iOS; or /dev/cowftl0, ext4 on cowftl, with that UBIFS as
++# the spare root.
+ #
++# /dev/ftl0p2 is
+ # Read-write when the kernel came up with the write gates open
+ # (apple_ftl.enable_write=1 apple_ftl.write_volume=Linux, apple_ppn.allow_write=1,
+ # the nand-rw profile); read-only with the journal left alone otherwise (the
+@@ -46,7 +49,36 @@ p105_ubi_mount() {
+     mount -t ubifs -o "$1" ubi0:rootfs /newroot
+ }
+ 
+-p105_try_ubi_root() {
++# Random numbers.  Until the kernel's generator has collected 256 bits, a read
++# of /dev/urandom keeps its CPU busy collecting them: udevd and mkswap did, on
++# both CPUs, for 0.4 s of every boot.  So it gets the seed the last boot left
++# on this root (tools/seedrng: gone from the flash before it counts, and a new
++# one saved at once).  In the background; p105_seed_wait before /dev moves.
++nand_seed=''
++p105_seed_rng() {
++    nand_seed=''
++    [ -x /sbin/seedrng ] && [ -d /newroot/var/lib ] || return 0
++    /sbin/seedrng /newroot/var/lib/seedrng </dev/null >/dev/null 2>&1 &
++    nand_seed=$!
++}
++p105_seed_wait() {
++    # whatever became of it: without a seed the boot is only slower
++    [ -z "$nand_seed" ] || wait "$nand_seed" || true
++    nand_seed=''
++}
++# Before the root is unmounted again: where there was no seed, a child of
++# seedrng waits to save the first one, and holds the root while it does.
++p105_seed_end() {
++    p105_seed_wait
++    for nand_try in 1 2 3 4 5 6 7 8 9 10; do
++        killall seedrng 2>/dev/null || break
++        sleep 0.1
++    done
++}
++
++# The NAND driver on, and its flash as MTD devices: "apple-nand" for UBI and,
++# with apple_ftl.mtd_raw=N, "apple-nand-raw" for cowftl.
++p105_mtd_on() {
+     if ! grep -qx apple-aic1-timer /sys/devices/system/clockevents/clockevent0/current_device 2>/dev/null; then
+         nand_usb_ready=0
+         for nand_state in /sys/class/udc/*/state; do
+@@ -60,23 +92,91 @@ p105_try_ubi_root() {
+     [ -w "$nand_ftl/mtd" ] || return 1
+     command -v ubiattach >/dev/null 2>&1 || return 1
+     [ "$(cat "$nand_ppn/allow_write" 2>/dev/null)" = Y ] || return 1
+-    echo "P105 UBI: attaching apple-nand (SLC)" > /dev/kmsg
++    echo "$1" > /dev/kmsg
+     if [ -w "$nand_ppn/hold_probe" ]; then
+         echo 0 > "$nand_ppn/hold_probe" || return 1
+     fi
+     if [ ! -L /sys/bus/platform/devices/31200000.ppn/driver ]; then
+         echo 31200000.ppn > /sys/bus/platform/drivers/apple-ppn/bind || return 1
+     fi
+-    echo 1 > "$nand_ftl/mtd" || return 1
++    # on already, when the spare root comes after the first one
++    [ "$(cat "$nand_ftl/mtd")" = 1 ] || echo 1 > "$nand_ftl/mtd" || return 1
++    nand_preload=''
++}
++
++# From a root mounted on /newroot into its stage 2.  $1 is called with the reason
++# when that can't be; the rest are variables for boot-preload.
++p105_enter_root() {
++    nand_undo=$1
++    shift
++    p105_seed_rng
++    # What this boot is going to read, read ahead in the background from here
++    # on (tools/boot-preload; only where it is installed).  It makes the root
++    # it is started in its own, so it goes on through switch_root, and however
++    # late it gets to run: by then /newroot may be an empty directory.
++    if [ -x /newroot/usr/local/sbin/boot-preload ] && [ ! -e /newroot/etc/cascadia/boot-preload.off ]; then
++        cd /newroot
++        env "$@" ./usr/local/sbin/boot-preload boot . </dev/null >/dev/null 2>&1 &
++        nand_preload=$!
++        cd /
++    fi
++    p105_refresh_root nand
++    if [ "${P105_USB_DISCONNECTED:-0}" = 1 ]; then
++        for u in /sys/class/udc/*/soft_connect; do echo connect > "$u" 2>/dev/null; done
++        P105_USB_DISCONNECTED=0
++        echo "P105: USB reconnected (overlapped with NAND attach)" > /dev/kmsg
++    fi
++    p105_seed_wait
++    nand_moved=''
++    for nand_tree in proc sys dev; do
++        if ! mount --move "/$nand_tree" "/newroot/$nand_tree"; then
++            for nand_back in $nand_moved; do
++                mount --move "/newroot/$nand_back" "/$nand_back"
++            done
++            "$nand_undo" "moving $nand_tree failed"
++            return 1
++        fi
++        nand_moved="$nand_tree $nand_moved"
++    done
++    exec switch_root /newroot /sbin/p105-nand-init
++}
++
++# Whatever still runs from /newroot, and /newroot itself.
++p105_leave_root() {
++    [ -z "$nand_preload" ] || { kill "$nand_preload"; wait "$nand_preload"; } 2>/dev/null
++    nand_preload=''
++    p105_seed_end
++    umount /newroot 2>/dev/null
++}
++
++# Does the part behind UBI's begin with blocks of UBI's?  Every one of them has
++# this in its first bytes, and none of cowftl's.
++p105_ubi_in_raw() {
++    nand_raw=$(sed -n 's/^\(mtd[0-9]*\):.*"apple-nand-raw"$/\1/p' /proc/mtd)
++    [ -n "$nand_raw" ] || return 1
++    for nand_block in 0 1 2 3; do
++        [ "$(dd "if=/dev/$nand_raw" bs=4 skip=$((nand_block * 524288)) count=1 2>/dev/null)" != 'UBI#' ] || return 0
++    done
++    return 1
++}
++
++p105_try_ubi_root() {
++    p105_mtd_on "P105 UBI: attaching apple-nand (SLC)" || return 1
+     p105_ubi_giveup() {
+         echo "P105 UBI: $1; NAND detached" > /dev/kmsg
+-        umount /newroot 2>/dev/null
++        p105_leave_root
+         ubidetach -p /dev/mtd0 2>/dev/null || true
+         echo 0 > "$nand_ftl/mtd" 2>/dev/null || true
+         return 1
+     }
+     [ -c /dev/mtd0 ] || sleep 1
+     [ -c /dev/mtd0 ] || { p105_ubi_giveup "no /dev/mtd0"; return 1; }
++    # A flash that is split otherwise than apple_ftl.mtd_raw= says: UBI on a
++    # piece of its blocks can't find its volume, and may write while it looks.
++    if p105_ubi_in_raw; then
++        p105_ubi_giveup "the raw part has blocks of UBI's: this flash is split differently, nothing attached"
++        return 1
++    fi
+     ubiattach -p /dev/mtd0 || { p105_ubi_giveup "ubiattach failed"; return 1; }
+     mkdir -p /newroot
+     p105_ubi_mount "rw,noatime,compr=lzo,chk_data_crc" "$(p105_ubi_rootflags)" ||
+@@ -85,25 +185,59 @@ p105_try_ubi_root() {
+         p105_ubi_giveup "no /sbin/p105-nand-init on ubi0:rootfs"
+         return 1
+     fi
+-    p105_refresh_root nand
+-    nand_moved=''
+-    for nand_tree in proc sys dev; do
+-        if ! mount --move "/$nand_tree" "/newroot/$nand_tree"; then
+-            for nand_back in $nand_moved; do
+-                mount --move "/newroot/$nand_back" "/$nand_back"
+-            done
+-            p105_ubi_giveup "moving $nand_tree failed"
+-            return 1
+-        fi
+-        nand_moved="$nand_tree $nand_moved"
+-    done
+-    exec switch_root /newroot /sbin/p105-nand-init
++    # two readers, because this kernel's driver reads on both buses at once
++    p105_enter_root p105_ubi_giveup BOOT_PRELOAD_READERS=2
++}
++
++# root=/dev/cowftl0: ext4 on cowftl, our own flash translation layer, in the raw
++# part of the NAND.  The module is in this image, so it is the one for this
++# kernel.  When this root can't be had, ubi0:rootfs is the spare one, in the same
++# boot; the log says why, and so does /dev/.p105-spare, for the desktop.  That is
++#  - when there is no volume, no file system or no root in it;
++#  - when ext4 has found errors in itself: e2fsck is on the spare root;
++#  - when three boots in a row from it didn't get as far as the desktop.  Every
++#    boot adds a line to root.tries, and cowftl-boot deletes the file once the
++#    desktop runs;
++#  - when root.spare is there: somebody asked for it, for one boot.
++p105_cow_giveup() {
++    echo "P105 COW: $1: taking the spare root, UBIFS" > /dev/kmsg
++    echo "$1" > /dev/.p105-spare
++    p105_leave_root
++    rmmod cowftl 2>/dev/null || true
++    return 1
++}
++p105_try_cow_root() {
++    p105_mtd_on "P105 COW: attaching apple-nand-raw" || return 1
++    nand_flags=/newroot/etc/cascadia
++    insmod /lib/cowftl.ko mtd=apple-nand-raw || { p105_cow_giveup "cowftl found no volume"; return 1; }
++    nand_try=0
++    while [ ! -b /dev/cowftl0 ] && [ $nand_try -lt 30 ]; do sleep 0.1; nand_try=$((nand_try + 1)); done
++    mkdir -p /newroot
++    mount -t ext4 -o rw,noatime,discard /dev/cowftl0 /newroot || { p105_cow_giveup "no ext4 on cowftl0"; return 1; }
++    nand_errors=$(cat /sys/fs/ext4/cowftl0/errors_count 2>/dev/null)
++    [ "${nand_errors:-0}" = 0 ] || { p105_cow_giveup "ext4 has found $nand_errors errors in it"; return 1; }
++    [ -x /newroot/sbin/p105-nand-init ] || { p105_cow_giveup "no /sbin/p105-nand-init in it"; return 1; }
++    if [ -e "$nand_flags/root.spare" ]; then
++        # once: gone from the flash before it counts
++        rm -f "$nand_flags/root.spare" && sync
++        p105_cow_giveup "it was asked for"
++        return 1
++    fi
++    nand_tries=$(cat "$nand_flags/root.tries" 2>/dev/null | wc -l)
++    [ "$nand_tries" -lt 3 ] || { p105_cow_giveup "the last $nand_tries boots from cowftl did not reach the desktop"; return 1; }
++    mkdir -p "$nand_flags"
++    echo "$(cat /etc/p105-initramfs 2>/dev/null)" >> "$nand_flags/root.tries"
++    sync "$nand_flags/root.tries" "$nand_flags"
++    echo "P105 COW: root is ext4 on cowftl0 (try $((nand_tries + 1)))" > /dev/kmsg
++    # cowftl reads all requests that wait in one go: have some wait
++    p105_enter_root p105_cow_giveup BOOT_PRELOAD_READERS=2 BOOT_PRELOAD_AHEAD=512
+ }
+ 
+ p105_try_nand_root() {
+     nand_selected=0
+     for nand_arg in $(cat /proc/cmdline); do
+         case "$nand_arg" in
++            root=/dev/cowftl0) p105_try_cow_root || p105_try_ubi_root; return $? ;;
+             root=ubi0:rootfs) p105_try_ubi_root; return $? ;;
+             root=/dev/ftl0p2) nand_selected=1 ;;
+         esac
+@@ -142,6 +276,7 @@ p105_try_nand_root() {
+     # fallback roots do not use it, and ./cascadia a5 nand-volume needs it free.
+     p105_nand_giveup() {
+         echo "P105 NAND: $1; NAND left unmounted" > /dev/kmsg
++        p105_seed_end
+         umount /newroot 2>/dev/null
+         echo 0 > "$nand_ftl/mount"
+         return 1
+@@ -162,10 +297,17 @@ p105_try_nand_root() {
+         p105_nand_giveup "no /sbin/p105-nand-init on the Linux volume"
+         return 1
+     fi
++    p105_seed_rng
+     # the image's stage 2, NAND tools, firmware, keys (initramfs/init); the
+     # root's own copies may be older -- an old `ios` once ran raw iosnand
+     # under apple_ppn
+     p105_refresh_root nand
++    if [ "${P105_USB_DISCONNECTED:-0}" = 1 ]; then
++        for u in /sys/class/udc/*/soft_connect; do echo connect > "$u" 2>/dev/null; done
++        P105_USB_DISCONNECTED=0
++        echo "P105: USB reconnected (overlapped with NAND attach)" > /dev/kmsg
++    fi
++    p105_seed_wait
+     nand_moved=''
+     for nand_tree in proc sys dev; do
+         if ! mount --move "/$nand_tree" "/newroot/$nand_tree"; then
+diff --git a/devices/a5/tests/test-p105-nand-root.sh b/devices/a5/tests/test-p105-nand-root.sh
+index c07894e..1dfab27 100755
+--- a/devices/a5/tests/test-p105-nand-root.sh
++++ b/devices/a5/tests/test-p105-nand-root.sh
+@@ -6,7 +6,16 @@
+ #    split, and neither noglob nor its variables leak into the sourcing shell;
+ #  - p105_ubi_mount: the value goes to mount as one -o argument; a mount that
+ #    fails with it is retried once with the base options and logged to kmsg;
+-#  - p105_try_ubi_root end to end against a fake sysfs, mount and switch_root.
++#  - p105_try_ubi_root end to end against a fake sysfs, mount and switch_root;
++#  - boot-preload: started in the root once that is mounted, not waited for;
++#    the script's own directory stays /; not without the program or with its .off file; ended before
++#    the root is unmounted again when stage 1 gives up;
++#  - seedrng: run on the mounted root's /var/lib/seedrng, done before /dev and
++#    /proc move away, and no reason not to boot whatever it does;
++#  - root=/dev/cowftl0: ext4 on cowftl, and UBIFS instead, in the same boot,
++#    whenever that can't be the root, is asked not to be, or didn't get as far
++#    as the desktop three times;
++#  - a flash that is split differently: UBI is not attached.
+ # Runs under "busybox sh" when there is one (the initramfs shell), else sh;
+ # P105_TEST_SH overrides (e.g. a qemu-arm wrapper around the iPad's busybox).
+ set -eu
+@@ -23,11 +32,15 @@ t=$(mktemp -d)
+ trap 'rm -rf "$t"' EXIT
+ 
+ # The script with every absolute path it touches moved under $t.
+-sed -e "s|/proc/cmdline|$t/cmdline|g" -e "s|/dev/kmsg|$t/kmsg|g" \
++sed -e "s|/proc/cmdline|$t/cmdline|g" -e "s|> */dev/kmsg|>> $t/kmsg|g" \
+     -e "s|/newroot|$t/newroot|g" -e "s|/sys/|$t/sys/|g" \
+-    -e "s|/dev/mtd0|/dev/null|g" "$src" > "$t/p105-nand-root"
++    -e "s|/dev/mtd0|/dev/null|g" -e "s|/sbin/seedrng|$t/ram/seedrng|g" \
++    -e "s|! -b /dev/cowftl0|! -e $t/cowftl0|" -e "s|/dev/.p105-spare|$t/spare|g" \
++    -e "s|/proc/mtd)|$t/mtd)|" -e 's|if=/dev/\$nand_raw|if='"$t"'/raw/$nand_raw|' "$src" > "$t/p105-nand-root"
++grep -q "$t/mtd)" "$t/p105-nand-root" && grep -q "if=$t/raw/" "$t/p105-nand-root" || { echo "the script reads /proc/mtd in another way now"; exit 1; }
++mkdir "$t/raw"; : > "$t/mtd"
+ 
+-mkdir -p "$t/bin" "$t/glob" \
++mkdir -p "$t/bin" "$t/glob" "$t/ram" \
+     "$t/sys/devices/system/clockevents/clockevent0" \
+     "$t/sys/module/apple_ftl/parameters" "$t/sys/module/apple_ppn/parameters" \
+     "$t/sys/bus/platform/devices/31200000.ppn"
+@@ -56,8 +69,20 @@ check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got [$2] want [$3]"; f
+ MOUNT_FAIL=
+ mount() {
+     echo "mount $# $*" >> "$T/calls"
+-    [ "$1" = --move ] && return 0
++    if [ "$1" = --move ]; then
++        [ "$MOUNT_FAIL" = move ] || return 0
++        started
++        return 32
++    fi
+     [ "$MOUNT_FAIL" = all ] && return 32
++    if [ "$2" = ext4 ]; then
++        [ "$MOUNT_FAIL" != ext4 ] || return 32
++        # what is on this volume stays there from one boot to the next
++        rm -rf "$T/newroot"
++        ln -s "$T/cowroot" "$T/newroot"
++        return 0
++    fi
++    [ ! -L "$T/newroot" ] || { rm "$T/newroot"; mkdir "$T/newroot"; }
+     m_opts=$4
+     (
+         IFS=,
+@@ -72,11 +97,33 @@ mount() {
+     mkdir -p "$T/newroot/sbin"
+     printf '#!/bin/sh\n' > "$T/newroot/sbin/p105-nand-init"
+     chmod +x "$T/newroot/sbin/p105-nand-init"
++    [ -z "$SEED" ] || mkdir -p "$T/newroot/var/lib"
++    [ -z "$PRELOAD" ] && return 0
++    mkdir -p "$T/newroot/usr/local/sbin" "$T/newroot/etc/cascadia"
++    [ "$PRELOAD" = off ] && : > "$T/newroot/etc/cascadia/boot-preload.off"
++    # runs until it is killed, and says so
++    cat > "$T/newroot/usr/local/sbin/boot-preload" <<EOP
++#!/bin/sh
++trap 'echo "preload ended" >> "$T/calls"; exit 0' TERM
++echo \$\$ > "$T/preload.pid"
++echo "preload \$* in \$(pwd -P), \$BOOT_PRELOAD_READERS readers" >> "$T/calls"
++n=0; while [ \$n -lt 100 ]; do sleep 0.1; n=\$((n + 1)); done
++echo "preload finished" >> "$T/calls"
++EOP
++    [ "$PRELOAD" = noexec ] || chmod +x "$T/newroot/usr/local/sbin/boot-preload"
+ }
+-umount() { echo "umount $*" >> "$T/calls"; }
++PRELOAD=
++SEED=
++started() { n=0; while ! grep -q '^preload boot' "$T/calls" && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done; }
++umount() { echo "umount $*" >> "$T/calls"; [ ! -L "$T/newroot" ] || { rm "$T/newroot"; mkdir "$T/newroot"; }; }
++INSMOD_FAIL=
++insmod() { echo "insmod $*" >> "$T/calls"; [ -z "$INSMOD_FAIL" ] || return 1; : > "$T/cowftl0"; }
++rmmod() { echo "rmmod $*" >> "$T/calls"; rm -f "$T/cowftl0"; }
+ ubiattach() { echo "ubiattach $*" >> "$T/calls"; }
+ ubidetach() { echo "ubidetach $*" >> "$T/calls"; }
+ p105_refresh_root() { :; }
++# this test's own ones only: two of these tests at once ended each other's
++killall() { pkill -f "$T/ram/.*$1"; }
+ 
+ reset() { : > "$T/calls"; : > "$T/kmsg"; rm -rf "$T/newroot"; printf '%s\n' "$1" > "$T/cmdline"; }
+ nmounts() { grep -c '^mount [0-9]* -t ubifs' "$T/calls" || true; }
+@@ -169,6 +216,188 @@ check "e2e no ubifs: no switch_root" "$(grep -c '^switch_root' "$T/calls" || tru
+ check "e2e no ubifs: no old variables" "${ubi_opts-unset}${ubi_extra-unset}${nand_opt-unset}" "unsetunsetunset"
+ case $- in *f*) bad "e2e: noglob leaked" ;; *) ok "e2e: globbing still on" ;; esac
+ 
++# --- boot-preload ----------------------------------------------------------
++order() { grep -E '^(preload|umount|ubidetach|switch_root)' "$T/calls" | cut -d' ' -f1,2 | tr '\n' ','; }
++end_preload() { p=$(cat "$T/preload.pid"); kill "$p" 2>/dev/null; while kill -0 "$p" 2>/dev/null; do sleep 0.1; done; }
++for PRELOAD in '' off noexec; do
++    reset "root=ubi0:rootfs"
++    ( p105_try_ubi_root ) && r=0 || r=$?
++    sleep 0.3
++    check "preload '$PRELOAD': not started, boots on" "$(order)" "switch_root $T/newroot,"
++done
++PRELOAD=yes
++reset "root=ubi0:rootfs"
++t0=$(cut -d. -f1 /proc/uptime)
++( p105_try_ubi_root ) && r=0 || r=$?
++check "preload: not waited for" "$([ $(($(cut -d. -f1 /proc/uptime) - t0)) -lt 5 ] && echo yes)" yes
++started
++check "preload: started in the root, still running after switch_root" "$(grep '^preload' "$T/calls")" "preload boot . in $(cd "$T/newroot" && pwd -P), 2 readers"
++check "preload: switch_root all the same" "$(grep -c "^switch_root $T/newroot /sbin/p105-nand-init" "$T/calls")" 1
++end_preload
++reset "root=ubi0:rootfs"
++MOUNT_FAIL=move
++p105_try_ubi_root && r=0 || r=$?
++MOUNT_FAIL=
++check "preload: ended before the root is unmounted when stage 1 gives up" "$r $(order)" "1 preload boot,preload ended,umount $T/newroot,ubidetach -p,"
++check "preload: stage 1 is back in /" "$(pwd)" /
++PRELOAD=
++
++# --- seedrng ---------------------------------------------------------------
++# the fake takes a while, so that whoever does not wait for it shows
++seed_program() {
++    cat > "$T/ram/seedrng" <<EOP
++#!/bin/sh
++echo "seedrng $1 \$*" >> "$T/calls"
++sleep 0.4
++echo "seedrng done" >> "$T/calls"
++exit $2
++EOP
++    chmod +x "$T/ram/seedrng"
++}
++seed_order() { grep -E '^(seedrng|mount [0-9]* (-t|--move)|umount|switch_root)' "$T/calls" | sed -E 's/^mount [0-9]* (-t|--move).*/\1/' | cut -d' ' -f1,2 | uniq | tr '\n' ','; }
++SEED=yes
++rm -f "$T/ram/seedrng"
++reset "root=ubi0:rootfs"
++( p105_try_ubi_root ) && r=0 || r=$?
++check "seedrng: not in the image, boots on" "$(seed_order)" "-t,--move,switch_root $T/newroot,"
++for how in 0 1; do
++    seed_program started $how
++    reset "root=ubi0:rootfs"
++    ( p105_try_ubi_root ) && r=0 || r=$?
++    check "seedrng (exit $how): on the mounted root, done before /dev moves" "$(seed_order)" "-t,seedrng started,seedrng done,--move,switch_root $T/newroot,"
++    check "seedrng (exit $how): the root's own seed directory" "$(grep -c "^seedrng started $T/newroot/var/lib/seedrng\$" "$T/calls")" 1
++done
++PRELOAD=yes
++reset "root=ubi0:rootfs"
++( p105_try_ubi_root ) && r=0 || r=$?
++started
++at() { grep -n "^$1" "$T/calls" | cut -d: -f1; }
++check "seedrng: the preloader does not wait for it" "$(grep -E '^(seedrng|preload)' "$T/calls" | cut -d' ' -f1,2 | sort -s -k1,1 | tr '\n' ',') $([ "$(at 'preload boot')" -lt "$(at 'seedrng done')" ] && echo before)" \
++    "preload boot,seedrng started,seedrng done, before"
++end_preload
++PRELOAD=
++# without a seed it leaves a child behind that saves one later, and holds the root meanwhile
++seed_program started 0
++cat >> "$T/ram/seedrng.child" <<EOP
++#!/bin/sh
++trap 'echo "seedrng child ended" >> "$T/calls"; exit 0' TERM
++n=0; while [ \$n -lt 100 ]; do sleep 0.1; n=\$((n + 1)); done
++echo "seedrng child left alone" >> "$T/calls"
++EOP
++mkdir -p "$T/ram/child"; mv "$T/ram/seedrng.child" "$T/ram/child/seedrng"; chmod +x "$T/ram/child/seedrng"
++sed -i "s|^exit|\"$T/ram/child/seedrng\" \&\nexit|" "$T/ram/seedrng"
++reset "root=ubi0:rootfs"
++MOUNT_FAIL=move
++p105_try_ubi_root && r=0 || r=$?
++MOUNT_FAIL=
++check "seedrng: one that still saves a seed is ended before the root is unmounted when stage 1 gives up" \
++    "$r $(grep -E '^(seedrng child|umount)' "$T/calls" | cut -d' ' -f1-3 | tr '\n' ',')" "1 seedrng child ended,umount $T/newroot,"
++pkill -KILL -f "$T/ram/child/seedrng" 2>/dev/null
++reset "root=ubi0:rootfs"
++( p105_try_ubi_root ) && r=0 || r=$?
++check "seedrng: and is left alone when the root boots" "$r $(grep -c '^seedrng child' "$T/calls")" "0 0"
++pkill -KILL -f "$T/ram/child/seedrng" 2>/dev/null
++SEED=
++rm -rf "$T/ram/seedrng" "$T/ram/child"
++seed_program started 0
++reset "root=ubi0:rootfs"
++( p105_try_ubi_root ) && r=0 || r=$?
++check "seedrng: a root without /var/lib is left alone" "$(seed_order)" "-t,--move,switch_root $T/newroot,"
++
++# --- root=/dev/cowftl0 -----------------------------------------------------
++cowroot() {     # a volume with a root in it, which notes how it was started
++    rm -rf "$T/cowroot" "$T/sys/fs"
++    mkdir -p "$T/cowroot/sbin" "$T/cowroot/usr/local/sbin" "$T/sys/fs/ext4/cowftl0"
++    echo 0 > "$T/sys/fs/ext4/cowftl0/errors_count"
++    printf '#!/bin/sh\n' > "$T/cowroot/sbin/p105-nand-init"
++    printf '#!/bin/sh\necho "cow preload $BOOT_PRELOAD_READERS $BOOT_PRELOAD_AHEAD" >> "%s"\n' "$T/calls" > "$T/cowroot/usr/local/sbin/boot-preload"
++    chmod +x "$T/cowroot/sbin/p105-nand-init" "$T/cowroot/usr/local/sbin/boot-preload"
++}
++boot() {        # one boot; stage 1 starts from nothing every time
++    reset "${1:-console=tty0 root=/dev/cowftl0 rw}"
++    rm -f "$T/cowftl0" "$T/spare"
++    echo 0 > "$T/sys/module/apple_ftl/parameters/mtd"
++    ( p105_try_nand_root ) && r=0 || r=$?
++    n=0; while [ "$COW" = yes ] && ! grep -q '^cow preload' "$T/calls" && [ $n -lt 30 ]; do sleep 0.1; n=$((n + 1)); done
++}
++way() { grep -E '^(insmod|rmmod|ubiattach|umount|switch_root|mount [0-9]* -t)' "$T/calls" | sed -E 's/^mount [0-9]* -t ([a-z0-9]*) .*/\1/' | cut -d' ' -f1 | tr '\n' ' '; }
++tries() { cat "$T/cowroot/etc/cascadia/root.tries" 2>/dev/null | wc -l; }
++SPARE="ubiattach ubifs switch_root "
++cowroot
++COW=yes
++boot
++check "cowftl: its root is entered" "$(way)" "insmod ext4 switch_root "
++check "cowftl: the module of this image, only the raw part" "$(grep -c '^insmod /lib/cowftl.ko mtd=apple-nand-raw$' "$T/calls")" 1
++check "cowftl: how it is mounted" "$(grep -c "^mount 6 -t ext4 -o rw,noatime,discard /dev/cowftl0 $T/newroot" "$T/calls")" 1
++check "cowftl: the preloader asks ahead" "$(grep '^cow preload' "$T/calls")" "cow preload 2 512"
++check "cowftl: a line for this boot, no reason noted" "$(tries) $(ls "$T/spare" 2>/dev/null)" "1 "
++boot; boot
++check "cowftl: the third boot that didn't get to the desktop still tries" "$(way)$(tries)" "insmod ext4 switch_root 3"
++COW=
++boot
++check "cowftl: after three the spare root" "$(way)" "insmod ext4 umount rmmod $SPARE"
++check "cowftl: and why" "$(cat "$T/spare")/$(grep -c 'P105 COW: the last 3 boots from cowftl did not reach the desktop: taking the spare root, UBIFS' "$T/kmsg")" "the last 3 boots from cowftl did not reach the desktop/1"
++boot
++check "cowftl: it stays there" "$(way)$(tries)" "insmod ext4 umount rmmod ${SPARE}3"
++rm "$T/cowroot/etc/cascadia/root.tries"
++COW=yes
++boot
++check "cowftl: until somebody deletes the file" "$(way)$(tries)" "insmod ext4 switch_root 1"
++COW=
++: > "$T/cowroot/etc/cascadia/root.spare"
++boot
++check "cowftl: the spare root on request" "$(way)$(cat "$T/spare")" "insmod ext4 umount rmmod ${SPARE}it was asked for"
++check "cowftl: once, and it doesn't count as a try" "$(ls "$T/cowroot/etc/cascadia/root.spare" 2>/dev/null)$(tries)" 1
++cowroot
++INSMOD_FAIL=1 
++boot
++INSMOD_FAIL=
++check "cowftl: no volume" "$(way)$(cat "$T/spare")" "insmod umount rmmod ${SPARE}cowftl found no volume"
++MOUNT_FAIL=ext4
++boot
++MOUNT_FAIL=
++check "cowftl: no file system" "$(way)$(cat "$T/spare")" "insmod ext4 umount rmmod ${SPARE}no ext4 on cowftl0"
++echo 7 > "$T/sys/fs/ext4/cowftl0/errors_count"
++boot
++check "cowftl: errors in it" "$(way)$(cat "$T/spare")/$(tries)" "insmod ext4 umount rmmod ${SPARE}ext4 has found 7 errors in it/0"
++rm "$T/sys/fs/ext4/cowftl0/errors_count"
++rm "$T/cowroot/sbin/p105-nand-init"
++boot
++check "cowftl: no root in it" "$(way)$(cat "$T/spare")" "insmod ext4 umount rmmod ${SPARE}no /sbin/p105-nand-init in it"
++cowroot
++boot "root=/dev/cowftl0 rootflags=bulk_read"
++check "cowftl: rootflags= are UBIFS's" "$(way)" "insmod ext4 switch_root "
++MOUNT_FAIL=move
++boot
++MOUNT_FAIL=
++check "cowftl: neither can be entered: back to stage 1, the NAND off" "$r $(way)$(cat "$T/sys/module/apple_ftl/parameters/mtd")" "1 insmod ext4 umount rmmod ubiattach ubifs umount 0"
++boot "root=ubi0:rootfs"
++check "root=ubi0:rootfs: cowftl is not touched" "$(way)" "$SPARE"
++
++# --- a flash that is split differently ---------------------------------------
++split() {       # a raw part whose block $1 begins with $2; - = no raw part
++    rm -f "$T/raw/mtd1"; printf 'dev:    size   erasesize  name\nmtd0: 4ea00000 00200000 "apple-nand"\n' > "$T/mtd"
++    [ "$1" != - ] || return 0
++    echo 'mtd1: 1c0000000 00200000 "apple-nand-raw"' >> "$T/mtd"
++    printf '%s' "$2" | dd of="$T/raw/mtd1" bs=4 seek=$(($1 * 524288)) 2>/dev/null; truncate -s 16777216 "$T/raw/mtd1"
++}
++REFUSED="the raw part has blocks of UBI's: this flash is split differently, nothing attached; NAND detached"
++for b in 0 2 3; do
++    split $b 'UBI#'
++    boot "root=ubi0:rootfs"
++    check "split: UBI's block $b in the raw part: UBI not attached, back to stage 1" "$r $(way)$(grep -cF "$REFUSED" "$T/kmsg")" "1 umount 1"
++done
++INSMOD_FAIL=1
++boot
++INSMOD_FAIL=
++check "split: the same after cowftl found nothing there" "$r $(way)$(cat "$T/sys/module/apple_ftl/parameters/mtd")" "1 insmod umount rmmod umount 0"
++split 9 'UBI#'; boot "root=ubi0:rootfs"
++check "split: only the first four blocks are looked at" "$(way)" "$SPARE"
++split 0 'FTLS'; boot "root=ubi0:rootfs"
++check "split: cowftl's blocks there: UBI attached" "$(way)" "$SPARE"
++split -; boot "root=ubi0:rootfs"
++check "split: no raw part: UBI attached" "$(way)" "$SPARE"
++
+ echo "fails=$fails"
+ [ "$fails" = 0 ]
+ EOF
+-- 
+2.56.1
+
