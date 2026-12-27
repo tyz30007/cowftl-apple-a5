@@ -1,0 +1,489 @@
+From 881fbad2dae9aa770ab10752afb9d0f58678e29d Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 10:16:40 +1100
+Subject: [PATCH] a5 apple_mtd: no page reads while the split's partitions
+ register
+
+With mtd_raw (the split), mtd_device_register() adds two partitions, and
+mtdpart's allocate_partition() calls _block_isbad on every eraseblock to
+count the bad ones. Under mtd_confirm=ubi-fast the blocks outside the
+attach sample are checked lazily, so that loop read page 0 of ~3,900
+blocks one at a time: 5.7 s of every boot (apple_mtd's two boot lines,
+3.34 s and 9.03 s, on kernel #50). UBI's scan then read every page 0
+again for the EC header.
+
+- While registering, isbad answers from the attach scan and reads
+  nothing; the other blocks stay unchecked until a user asks.
+- The lazy check reads page 0 through the read cache, so UBI's EC
+  header read, which follows its isbad call, finds it there. Pages due
+  a refresh are not cached (UBI must still see the bitflips and scrub).
+
+Boot reads: 332 sample + 3,881 isbad + 8,170 scan -> 332 + 8,170.
+
+Test: devices/a5/tests/test-apple-mtd-lazy-isbad.py (boot replay against
+a counting fake PPN, cache on and off; 3 mutants caught).
+---
+ .../files/drivers/mtd/nand/apple/apple_mtd.c  | 112 ++++---
+ devices/a5/tests/test-apple-mtd-lazy-isbad.py | 273 ++++++++++++++++++
+ 2 files changed, 352 insertions(+), 33 deletions(-)
+ create mode 100644 devices/a5/tests/test-apple-mtd-lazy-isbad.py
+
+diff --git a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+index 6c4575f..d49e3fc 100644
+--- a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
++++ b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+@@ -128,6 +128,7 @@ struct amtd {
+ 	bool ftl_area;
+ 	bool ubi_only;			/* writable only over blank or UBI blocks */
+ 	bool fast_scan;			/* ubi-fast: scan anchor + strided sample, lazy isbad */
++	bool registering;		/* mtd_device_register() runs: isbad reads nothing */
+ 	u8 *buf;			/* AMTD_MAX_BATCH pages */
+ 	u8 *meta;			/* SFTL_META_PAGE per page */
+ 	u8 *vbuf, *vmeta;		/* read-back */
+@@ -255,55 +256,70 @@ static void amtd_rcache_invalidate_all(struct amtd *m)
+ 		m->rcache[i].valid = false;
+ }
+ 
+-/* Read one page through the tunable LRU cache (caller holds m->lock).
+- * Clean pages (ret == 0) are cached; bitflip (ret > 0) and error pages are not. */
+-static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **out_buf)
++/*
++ * The cache slot holding (eb, page), with *hit set, or else the slot to read it
++ * into (the least recently used, marked invalid), or NULL with the cache off.
++ * Caller holds m->lock.
++ */
++static struct amtd_rcache_slot *amtd_rcache_get(struct amtd *m, u32 eb, u32 page, bool *hit)
+ {
+ 	unsigned int active = min_t(unsigned int, READ_ONCE(p_rcache_slots), AMTD_RCACHE_MAX);
+ 	struct amtd_rcache_slot *victim = &m->rcache[0];
+ 	unsigned int i;
+-	int ret;
+ 
++	*hit = false;
+ 	if (active != m->rcache_last_active) {
+ 		amtd_rcache_invalidate_all(m);
+ 		m->rcache_last_active = active;
+ 	}
+-	if (!active) {
+-		p_rcache_misses++;
+-		ret = amtd_read_page(m, eb, page, m->buf, m->meta);
+-		if (ret < 0)
+-			return ret;
+-		*out_buf = m->buf;
+-		return ret;
+-	}
+-
++	if (!active)
++		return NULL;
+ 	for (i = 0; i < active; i++) {
+ 		struct amtd_rcache_slot *s = &m->rcache[i];
+ 
+ 		if (s->valid && s->eb == eb && s->page == page) {
+ 			s->age = ++m->rcache_age;
+-			p_rcache_hits++;
+-			*out_buf = s->data;
+-			return 0;
++			*hit = true;
++			return s;
+ 		}
+ 		if (!s->valid)
+ 			victim = s;
+ 		else if (victim->valid && s->age < victim->age)
+ 			victim = s;
+ 	}
+-
+-	p_rcache_misses++;
+ 	victim->valid = false;
+-	ret = amtd_read_page(m, eb, page, victim->data, m->meta);
++	return victim;
++}
++
++static void amtd_rcache_fill(struct amtd *m, struct amtd_rcache_slot *s, u32 eb, u32 page)
++{
++	s->eb = eb;
++	s->page = page;
++	s->age = ++m->rcache_age;
++	s->valid = true;
++}
++
++/* Read one page through the tunable LRU cache (caller holds m->lock).
++ * Clean pages (ret == 0) are cached; bitflip (ret > 0) and error pages are not. */
++static int amtd_read_page_cached(struct amtd *m, u32 eb, u32 page, const u8 **out_buf)
++{
++	struct amtd_rcache_slot *s;
++	bool hit;
++	int ret;
++
++	s = amtd_rcache_get(m, eb, page, &hit);
++	if (hit) {
++		p_rcache_hits++;
++		*out_buf = s->data;
++		return 0;
++	}
++	p_rcache_misses++;
++	ret = amtd_read_page(m, eb, page, s ? s->data : m->buf, m->meta);
+ 	if (ret < 0)
+ 		return ret;
+-	if (ret == 0) {
+-		victim->eb = eb;
+-		victim->page = page;
+-		victim->age = ++m->rcache_age;
+-		victim->valid = true;
+-	}
+-	*out_buf = victim->data;
++	if (ret == 0 && s)
++		amtd_rcache_fill(m, s, eb, page);
++	*out_buf = s ? s->data : m->buf;
+ 	return ret;
+ }
+ 
+@@ -444,16 +460,44 @@ static int amtd_isbad(struct mtd_info *mtd, loff_t ofs)
+ 	if (amtd_locate(m, ofs, &eb, &page, &poff))
+ 		return -EINVAL;
+ 	if (m->bad_checked && !test_bit(eb, m->bad_checked)) {
++		/*
++		 * Registering the split's partitions asks about every block
++		 * (mtdpart counts the bad ones): answer from what the attach
++		 * scan found and leave the rest unchecked.  Reading them here,
++		 * one page at a time, took 5.7 s of every boot, and UBI's scan
++		 * read each of those page 0s again a moment later.
++		 */
++		if (READ_ONCE(m->registering))
++			return test_bit(eb, m->bad);
+ 		mutex_lock(&m->lock);
+ 		if (!test_bit(eb, m->bad_checked)) {
+-			u8 st = 0;
+-			int ret = apple_ppn_read_page(m->ppn, m->eb_bank[eb], m->eb_block[eb],
+-						      0, m->slc, m->buf, m->meta, &st);
++			struct amtd_rcache_slot *s;
++			bool hit;
+ 
+-			if (amtd_classify(ret, st, m->buf) == AMTD_P0_BAD) {
+-				pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n",
+-					m->eb_bank[eb], m->eb_block[eb], ret, st);
+-				set_bit(eb, m->bad);
++			/*
++			 * Through the read cache: UBI's scan asks this just
++			 * before it reads the same page 0 (the EC header).  A
++			 * page in the cache was read clean, so not bad.
++			 */
++			s = amtd_rcache_get(m, eb, 0, &hit);
++			if (!hit) {
++				u8 *buf = s ? s->data : m->buf;
++				u8 st = 0;
++				int ret;
++
++				p_rcache_misses++;
++				ret = apple_ppn_read_page(m->ppn, m->eb_bank[eb], m->eb_block[eb],
++							  0, m->slc, buf, m->meta, &st);
++				if (amtd_classify(ret, st, buf) == AMTD_P0_BAD) {
++					pr_info("apple_mtd: bank %u block %u is bad (%d, status %#x)\n",
++						m->eb_bank[eb], m->eb_block[eb], ret, st);
++					set_bit(eb, m->bad);
++				} else if (s && !ret && (st == SFTL_ST_OK || st == SFTL_ST_ERASED)) {
++					/* what amtd_read_page() would have cached */
++					if (st == SFTL_ST_ERASED)
++						memset(buf, 0xff, m->mtd.writesize);
++					amtd_rcache_fill(m, s, eb, 0);
++				}
+ 			}
+ 			set_bit(eb, m->bad_checked);
+ 		}
+@@ -750,6 +794,7 @@ static int amtd_attach(void)
+ 	m->mtd._block_markbad = amtd_markbad;
+ 	m->mtd._get_device = amtd_get_device;
+ 	m->mtd._put_device = amtd_put_device;
++	m->registering = true;
+ 	if (m->ubi_neb < m->neb) {
+ 		m->parts[0] = (struct mtd_partition) {
+ 			.name = "apple-nand", .offset = 0,
+@@ -763,6 +808,7 @@ static int amtd_attach(void)
+ 	} else {
+ 		ret = mtd_device_register(&m->mtd, NULL, 0);
+ 	}
++	WRITE_ONCE(m->registering, false);
+ 	if (ret)
+ 		goto err;
+ 	amtd_attached = m;
+diff --git a/devices/a5/tests/test-apple-mtd-lazy-isbad.py b/devices/a5/tests/test-apple-mtd-lazy-isbad.py
+new file mode 100644
+index 0000000..463c7fd
+--- /dev/null
++++ b/devices/a5/tests/test-apple-mtd-lazy-isbad.py
+@@ -0,0 +1,273 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Host test for apple_mtd's lazy bad-block check at boot (mtd_confirm=ubi-fast).
++
++Builds amtd_isbad(), amtd_read() and the read cache from apple_mtd.c against a
++fake PPN that counts page reads, then replays what a boot does:
++  1. mtd_device_register() with the mtd_raw split: mtdpart's allocate_partition()
++     calls _block_isbad on every eraseblock to count the bad ones.  That must
++     read nothing (it read ~3,900 page 0s one at a time, 5.7 s of every boot).
++  2. UBI's scan: for each PEB, isbad, then the EC header (64 bytes of page 0),
++     then the VID header (64 bytes of page 1).  Page 0 must be read once (the
++     isbad read is the one the EC header read finds in the cache) and every
++     block still checked before UBI uses it.
++  3. A retired block (status 0x45) is bad; a page due a refresh (0x42) is not
++     cached, so UBI's own read still reports the bitflips; an erased page 0 is
++     cached as 0xff; with the cache off (mtd_rcache_slots=0) the answers are the
++     same, only the page 0s are read twice; a write or erase drops the block's
++     cached pages; the cache counters still add up to the pages read.
++"""
++import re
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++APPLE = ROOT / "patches/files/drivers/mtd/nand/apple"
++SRC = APPLE / "apple_mtd.c"
++
++
++def extract_fn(text: str, name: str) -> str:
++    m = re.search(r"^static [^\n]*\b" + re.escape(name) + r"\(", text, re.M)
++    assert m, f"function {name} not found"
++    start = text.index("{", m.start())
++    end, depth = start + 1, 1
++    while depth:
++        depth += (text[end] == "{") - (text[end] == "}")
++        end += 1
++    return text[m.start():end]
++
++
++def define(text: str, name: str) -> str:
++    m = re.search(r"^#define\s+" + name + r"\s+.*$", text, re.M)
++    assert m, f"#define {name} not found"
++    return m.group(0)
++
++
++HEAD = r"""
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
++#define max(a, b) ((a) > (b) ? (a) : (b))
++#define READ_ONCE(x) (x)
++#define WRITE_ONCE(x, v) ((x) = (v))
++#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
++#define pr_info(...) ((void)0)
++#define pr_warn(...) ((void)0)
++#define BITS_PER_LONG (8 * sizeof(long))
++static int test_bit(u32 n, const unsigned long *b) { return (b[n / BITS_PER_LONG] >> (n % BITS_PER_LONG)) & 1; }
++static void set_bit(u32 n, unsigned long *b) { b[n / BITS_PER_LONG] |= 1UL << (n % BITS_PER_LONG); }
++static u64 div_u64_rem(u64 a, u32 b, u32 *rem) { *rem = a % b; return a / b; }
++struct mutex { int held; };
++static void mutex_lock(struct mutex *l) { if (l->held) { puts("FAIL lock held twice"); exit(1); } l->held = 1; }
++static void mutex_unlock(struct mutex *l) { l->held = 0; }
++#define SFTL_ST_OK 0x40
++#define SFTL_ST_REFRESH 0x42
++#define SFTL_ST_RETIRED 0x45
++#define SFTL_ST_ERASED 0x49
++#define PAGE 256
++#define NEB 64
++#define PPB 4
++struct mtd_ecc_stats { u32 corrected, failed; };
++struct mtd_info { u32 erasesize, writesize; void *priv; struct mtd_ecc_stats ecc_stats; };
++"""
++
++FAKE = r"""
++struct amtd {
++    struct mtd_info mtd;
++    void *ppn;
++    struct mutex lock;
++    u32 neb;
++    u16 *eb_block;
++    u8 *eb_bank;
++    unsigned long *bad;
++    unsigned long *bad_checked;
++    bool slc;
++    bool registering;
++    u8 *buf;
++    u8 *meta;
++    struct amtd_rcache_slot rcache[AMTD_RCACHE_MAX];
++    u64 rcache_age;
++    unsigned int rcache_last_active;
++};
++static unsigned int p_rcache_slots = 64;
++static u64 p_rcache_hits, p_rcache_misses;
++static u8 st_of[NEB][PPB];
++static unsigned reads[NEB][PPB], nreads;
++/* the fake PPN: page 0 of every block = EC header magic, page 1 = VID magic */
++static int apple_ppn_read_page(void *ppn, unsigned int bank, unsigned int block,
++                               unsigned int page, bool slc, u8 *data, u8 *meta, u8 *status)
++{
++    (void)ppn; (void)bank; (void)slc; (void)meta;
++    reads[block][page]++; nreads++;
++    *status = st_of[block][page] ? st_of[block][page] : SFTL_ST_OK;
++    memset(data, 0x5a, PAGE);
++    if (*status == SFTL_ST_ERASED) { memset(data, 0x00, PAGE); return 0; }
++    memcpy(data, page == 0 ? "UBI#" : "UBI!", 4);
++    data[4] = block;
++    return 0;
++}
++"""
++
++MAIN = r"""
++static struct amtd M;
++static u8 rcbuf[AMTD_RCACHE_MAX][PAGE], mbuf[16 * PAGE], mmeta[16 * 16];
++static unsigned long badb[2], chk[2];
++static u16 blk[NEB]; static u8 bank[NEB];
++static int failures;
++#define EXPECT(c, ...) do { if (!(c)) { printf("FAIL " __VA_ARGS__); puts(""); failures++; } } while (0)
++
++static void setup(unsigned slots)
++{
++    memset(&M, 0, sizeof(M)); memset(reads, 0, sizeof(reads)); nreads = 0;
++    memset(badb, 0, sizeof(badb)); memset(chk, 0, sizeof(chk)); memset(st_of, 0, sizeof(st_of));
++    p_rcache_hits = p_rcache_misses = 0; p_rcache_slots = slots;
++    M.mtd.writesize = PAGE; M.mtd.erasesize = PAGE * PPB; M.mtd.priv = &M; M.neb = NEB;
++    for (u32 i = 0; i < NEB; i++) { blk[i] = i; bank[i] = i & 3; }
++    M.eb_block = blk; M.eb_bank = bank; M.bad = badb; M.bad_checked = chk;
++    M.buf = mbuf; M.meta = mmeta;
++    for (int i = 0; i < AMTD_RCACHE_MAX; i++) M.rcache[i].data = rcbuf[i];
++    M.rcache_last_active = slots;
++    /* the attach scan (ubi-fast) checked blocks 0..7; block 3 was bad */
++    for (u32 i = 0; i < 8; i++) set_bit(i, chk);
++    set_bit(3, badb);
++    st_of[3][0] = SFTL_ST_RETIRED;
++    st_of[20][0] = SFTL_ST_RETIRED;     /* found bad only lazily */
++    st_of[30][0] = SFTL_ST_REFRESH;     /* bitflips: due a refresh */
++    st_of[40][0] = SFTL_ST_ERASED;      /* a blank PEB */
++}
++
++/* mtdpart's allocate_partition(): count the bad blocks of both parts */
++static int registration(void)
++{
++    int bad = 0;
++    M.registering = true;
++    for (u32 eb = 0; eb < NEB; eb++)
++        bad += amtd_isbad(&M.mtd, (loff_t)eb * M.mtd.erasesize);
++    M.registering = false;
++    return bad;
++}
++
++/* UBI's scan_all(): isbad, EC header, VID header */
++static int ubi_scan(unsigned *bitflips, unsigned *blank)
++{
++    int bad = 0; u8 h[64]; size_t rl;
++    *bitflips = *blank = 0;
++    for (u32 eb = 0; eb < NEB; eb++) {
++        if (amtd_isbad(&M.mtd, (loff_t)eb * M.mtd.erasesize)) { bad++; continue; }
++        int r = amtd_read(&M.mtd, (loff_t)eb * M.mtd.erasesize, 64, &rl, h);
++        EXPECT(r >= 0 && rl == 64, "eb %u: EC header read %d", eb, r);
++        if (r > 0) (*bitflips)++;
++        if (h[0] == 0xff && h[1] == 0xff) (*blank)++;
++        else EXPECT(!memcmp(h, "UBI#", 4) && h[4] == eb, "eb %u: wrong EC header data", eb);
++        r = amtd_read(&M.mtd, (loff_t)eb * M.mtd.erasesize + PAGE, 64, &rl, h);
++        EXPECT(r == 0 && !memcmp(h, "UBI!", 4) && h[4] == eb, "eb %u: VID header", eb);
++    }
++    return bad;
++}
++
++int main(void)
++{
++    unsigned flips, blank;
++    setvbuf(stdout, NULL, _IONBF, 0);
++    for (int pass = 0; pass < 2; pass++) {
++        unsigned slots = pass ? 0 : 64;
++        setup(slots);
++        int bad = registration();
++        EXPECT(nreads == 0, "[slots %u] registration read %u pages", slots, nreads);
++        EXPECT(bad == 1, "[slots %u] registration counted %d bad, want the 1 the scan found", slots, bad);
++        bad = ubi_scan(&flips, &blank);
++        EXPECT(bad == 2, "[slots %u] UBI saw %d bad blocks, want 2 (3 and 20)", slots, bad);
++        EXPECT(test_bit(20, badb), "[slots %u] block 20 not marked bad", slots);
++        for (u32 eb = 0; eb < NEB; eb++)
++            EXPECT(test_bit(eb, chk), "[slots %u] block %u never checked", slots, eb);
++        EXPECT(flips == 1, "[slots %u] bitflips reported for %u EC headers, want 1 (block 30)", slots, flips);
++        EXPECT(blank == 1, "[slots %u] %u blank EC headers, want 1 (block 40)", slots, blank);
++        unsigned p0 = 0, p1 = 0, want0, want1 = NEB - 2;
++        for (u32 eb = 0; eb < NEB; eb++) { p0 += reads[eb][0]; p1 += reads[eb][1]; }
++        /* with the cache: page 0 once per block (block 3 never: known bad;
++         * block 30 twice: a refresh page is not cached); without: unchecked
++         * blocks twice (isbad + EC header) */
++        want0 = slots ? (NEB - 1) + 1 : (NEB - 1) + (NEB - 8 - 1) ;
++        EXPECT(p0 == want0, "[slots %u] page 0 read %u times, want %u", slots, p0, want0);
++        EXPECT(p1 == want1, "[slots %u] page 1 read %u times, want %u", slots, p1, want1);
++        EXPECT(p_rcache_misses == nreads, "[slots %u] rcache_misses %llu != pages read %u",
++               slots, (unsigned long long)p_rcache_misses, nreads);
++        printf("INFO slots %u: registration 0 reads, scan %u reads (page 0: %u, page 1: %u), hits %llu\n",
++               slots, nreads, p0, p1, (unsigned long long)p_rcache_hits);
++    }
++    /* a write or erase of a block drops its cached page 0 */
++    setup(64);
++    u8 h[64]; size_t rl;
++    amtd_isbad(&M.mtd, 50LL * M.mtd.erasesize);
++    amtd_read(&M.mtd, 50LL * M.mtd.erasesize, 64, &rl, h);
++    EXPECT(reads[50][0] == 1, "cached page 0 read again (%u)", reads[50][0]);
++    amtd_rcache_invalidate_eb(&M, 50);
++    amtd_read(&M.mtd, 50LL * M.mtd.erasesize, 64, &rl, h);
++    EXPECT(reads[50][0] == 2, "page 0 not read again after the invalidate (%u)", reads[50][0]);
++    EXPECT(!M.lock.held, "lock left held");
++    if (!failures) puts("PASS lazy isbad");
++    return failures != 0;
++}
++"""
++
++
++class LazyIsbad(unittest.TestCase):
++    def build_and_run(self, text: str) -> subprocess.CompletedProcess:
++        m = re.search(r"^struct amtd_rcache_slot \{.*?^\};", text, re.M | re.S)
++        assert m, "struct amtd_rcache_slot not found"
++        slot = m.group(0)
++        fns = [extract_fn(text, n) for n in (
++            "amtd_locate", "amtd_read_page", "amtd_rcache_invalidate_eb",
++            "amtd_rcache_invalidate_all", "amtd_rcache_get", "amtd_rcache_fill",
++            "amtd_read_page_cached", "amtd_read", "amtd_isbad")]
++        classify = (APPLE / "apple_mtd_classify.h").read_text()
++        code = "\n".join([HEAD, define(text, "AMTD_RCACHE_MAX"), slot, FAKE, classify, *fns, MAIN])
++        with tempfile.TemporaryDirectory() as d:
++            c = Path(d) / "t.c"
++            c.write_text(code)
++            exe = Path(d) / "t"
++            subprocess.run(["cc", "-O1", "-Wall", "-Wno-unused-function", "-fsanitize=address,undefined",
++                            "-o", str(exe), str(c)], check=True)
++            return subprocess.run([str(exe)], capture_output=True, text=True)
++
++    def test_boot_reads(self):
++        r = self.build_and_run(SRC.read_text())
++        print(r.stdout, end="")
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++
++    def test_mutant_registration_reads(self):
++        """Without the registering check the registration reads every unchecked block."""
++        text = SRC.read_text()
++        cut = "\t\tif (READ_ONCE(m->registering))\n\t\t\treturn test_bit(eb, m->bad);\n"
++        self.assertIn(cut, text)
++        r = self.build_and_run(text.replace(cut, ""))
++        self.assertNotEqual(r.returncode, 0)
++        self.assertIn("registration read", r.stdout)
++
++    def test_mutant_isbad_bypasses_cache(self):
++        """An isbad read that skips the cache makes UBI read every page 0 twice."""
++        text = SRC.read_text()
++        cut = "\t\t\t\t\tamtd_rcache_fill(m, s, eb, 0);\n"
++        self.assertIn(cut, text)
++        r = self.build_and_run(text.replace(cut, ""))
++        self.assertNotEqual(r.returncode, 0)
++        self.assertIn("page 0 read", r.stdout)
++
++    def test_mutant_refresh_cached(self):
++        """Caching a page due a refresh would hide its bitflips from UBI (no scrub)."""
++        text = SRC.read_text()
++        a = "(st == SFTL_ST_OK || st == SFTL_ST_ERASED)"
++        self.assertIn(a, text)
++        r = self.build_and_run(text.replace(a, "(st != SFTL_ST_RETIRED)"))
++        self.assertNotEqual(r.returncode, 0)
++        self.assertIn("bitflips", r.stdout)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+-- 
+2.56.1
+

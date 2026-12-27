@@ -1,0 +1,43 @@
+From da9d0b82d492bd4cf719c90531d081af08d8edac Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Berkay=20K=C3=B6sebay?= <brkosebay@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:05:57 +0100
+Subject: [PATCH] a5 irqchip/apple-aic1: Unmask on enable after a lazy disable
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+AIC1 masks a line when the event register delivers it, without the
+core knowing. A driver that disables its line lazily from the handler
+(disable_irq_nosync() without IRQ_DISABLE_UNLAZY) leaves the core's
+masked flag clear, so the next enable_irq() reaches unmask_irq(), which
+returns early, and the line stays masked in the AIC for good. On the
+iPhone 5 the H2FMI CDMA lines took one interrupt per boot this way.
+
+Provide .irq_enable, which irq_enable() calls on every enable from the
+disabled state, and unmask there.
+
+Assisted-by: LLM
+Signed-off-by: Berkay Kösebay <brkosebay@users.noreply.github.com>
+(cherry picked from commit e20322442b398ebe196d566c63b28de293a1a185)
+[OrchardLinux/linux#318, dab7ff30714c: the same three lines in Cascadia's copy of the driver]
+---
+ devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c b/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
+index 498e1da..49f3826 100644
+--- a/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
++++ b/devices/a5/patches/files/drivers/irqchip/irq-apple-aic1.c
+@@ -524,6 +524,9 @@ static struct irq_chip aic1_chip = {
+ 	.name		= "APPLE-AIC1",
+ 	.irq_mask	= aic1_irq_mask,
+ 	.irq_unmask	= aic1_irq_unmask,
++	/* Delivery auto-masks behind the core: after a lazy disable the core
++	 * still thinks the line unmasked, so unmask on every enable. */
++	.irq_enable	= aic1_irq_unmask,
+ 	.irq_eoi	= aic1_irq_eoi,
+ 	.flags		= IRQCHIP_SKIP_SET_WAKE,
+ };
+-- 
+2.56.1
+

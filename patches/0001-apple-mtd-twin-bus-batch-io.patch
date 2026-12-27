@@ -1,4 +1,4 @@
-From 73779322da0bc5443fe995eb21193cd3722e1bca Mon Sep 17 00:00:00 2001
+From a488eeb2e06633a7a655c904b358da6f81b05828 Mon Sep 17 00:00:00 2001
 From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 22:57:12 +1100
 Subject: [PATCH] a5 apple_mtd: batch read/program API for cowftl (twin-bus)
@@ -8,17 +8,15 @@ apple_mtd_read_batch() / apple_mtd_prog_batch(), exported GPL with
 buses; read-cache priming and opposite-bus prefetch of page 0 of the
 next eraseblock.
 
-Status: developed and measured on the 19-20 Dec kernels (#29, #30).
-NOT in the kernel the iPad runs (#28 of 21 Dec): that build used this
-file's previous version plus stage4/patches-perf/0002, and the running
-kernel exports no apple_mtd_*_batch symbol. This file already contains
-patches-perf/0002's apple_mtd.c hunks.
-
-Committed on 22 Dec from the uncommitted worktree (written 20 Dec).
+The installer's list gets the new header.  The stand-in driver in
+test-apple-mtd-lazy-isbad.py gets the fields and the batch read that the
+read path uses now.
 ---
  .../files/drivers/mtd/nand/apple/apple_mtd.c  | 382 +++++++++++++++++-
  .../files/include/linux/mtd/apple_mtd.h       |  21 +
- 2 files changed, 399 insertions(+), 4 deletions(-)
+ devices/a5/scripts/apply-kernel-patches.py    |   1 +
+ devices/a5/tests/test-apple-mtd-lazy-isbad.py |  25 +-
+ 4 files changed, 418 insertions(+), 11 deletions(-)
  create mode 100644 devices/a5/patches/files/include/linux/mtd/apple_mtd.h
 
 diff --git a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
@@ -505,6 +503,90 @@ index 0000000..66a21bf
 +			 u32 npages, const u8 *buf);
 +
 +#endif /* _LINUX_MTD_APPLE_MTD_H */
+diff --git a/devices/a5/scripts/apply-kernel-patches.py b/devices/a5/scripts/apply-kernel-patches.py
+index 0927309..de158c9 100644
+--- a/devices/a5/scripts/apply-kernel-patches.py
++++ b/devices/a5/scripts/apply-kernel-patches.py
+@@ -59,6 +59,7 @@ NEW_FILES = [
+     "drivers/gpu/drm/apple-sgx/apple_sgx_kms.c",
+     "include/uapi/drm/apple_sgx_drm.h",
+     "drivers/mtd/devices/mtd-apple-h2fmi.c",
++    "include/linux/mtd/apple_mtd.h",
+     "drivers/mmc/host/sdhci-apple-s5l.c",
+     "drivers/phy/phy-apple-s5l-usb.c",
+     "drivers/power/supply/apple-hdq-battery.c",
+diff --git a/devices/a5/tests/test-apple-mtd-lazy-isbad.py b/devices/a5/tests/test-apple-mtd-lazy-isbad.py
+index 463c7fd..ac01b7a 100644
+--- a/devices/a5/tests/test-apple-mtd-lazy-isbad.py
++++ b/devices/a5/tests/test-apple-mtd-lazy-isbad.py
+@@ -71,6 +71,8 @@ static void mutex_unlock(struct mutex *l) { l->held = 0; }
+ #define SFTL_ST_RETIRED 0x45
+ #define SFTL_ST_ERASED 0x49
+ #define PAGE 256
++#define SFTL_PAGE_SIZE PAGE
++#define SFTL_META_PAGE 64
+ #define NEB 64
+ #define PPB 4
+ struct mtd_ecc_stats { u32 corrected, failed; };
+@@ -89,6 +91,7 @@ struct amtd {
+     unsigned long *bad_checked;
+     bool slc;
+     bool registering;
++    u32 pages, last_read_eb, last_read_page;
+     u8 *buf;
+     u8 *meta;
+     struct amtd_rcache_slot rcache[AMTD_RCACHE_MAX];
+@@ -112,11 +115,17 @@ static int apple_ppn_read_page(void *ppn, unsigned int bank, unsigned int block,
+     data[4] = block;
+     return 0;
+ }
++static int apple_ppn_read_batch(void *ppn, struct apple_ppn_read_req *r, unsigned int n)
++{
++    for (; n; n--, r++)
++        r->ret = apple_ppn_read_page(ppn, r->bank, r->block, r->page, r->slc, r->data, r->meta, &r->status);
++    return 0;
++}
+ """
+ 
+ MAIN = r"""
+ static struct amtd M;
+-static u8 rcbuf[AMTD_RCACHE_MAX][PAGE], mbuf[16 * PAGE], mmeta[16 * 16];
++static u8 rcbuf[AMTD_RCACHE_MAX][PAGE], mbuf[AMTD_MAX_BATCH * PAGE], mmeta[AMTD_MAX_BATCH * SFTL_META_PAGE];
+ static unsigned long badb[2], chk[2];
+ static u16 blk[NEB]; static u8 bank[NEB];
+ static int failures;
+@@ -127,7 +136,7 @@ static void setup(unsigned slots)
+     memset(&M, 0, sizeof(M)); memset(reads, 0, sizeof(reads)); nreads = 0;
+     memset(badb, 0, sizeof(badb)); memset(chk, 0, sizeof(chk)); memset(st_of, 0, sizeof(st_of));
+     p_rcache_hits = p_rcache_misses = 0; p_rcache_slots = slots;
+-    M.mtd.writesize = PAGE; M.mtd.erasesize = PAGE * PPB; M.mtd.priv = &M; M.neb = NEB;
++    M.mtd.writesize = PAGE; M.mtd.erasesize = PAGE * PPB; M.mtd.priv = &M; M.neb = NEB; M.pages = PPB;
+     for (u32 i = 0; i < NEB; i++) { blk[i] = i; bank[i] = i & 3; }
+     M.eb_block = blk; M.eb_bank = bank; M.bad = badb; M.bad_checked = chk;
+     M.buf = mbuf; M.meta = mmeta;
+@@ -219,15 +228,17 @@ int main(void)
+ 
+ class LazyIsbad(unittest.TestCase):
+     def build_and_run(self, text: str) -> subprocess.CompletedProcess:
+-        m = re.search(r"^struct amtd_rcache_slot \{.*?^\};", text, re.M | re.S)
+-        assert m, "struct amtd_rcache_slot not found"
+-        slot = m.group(0)
++        structs = []
++        for name, src in (("amtd_rcache_slot", text), ("apple_ppn_read_req", (APPLE / "apple_ppn.h").read_text())):
++            m = re.search(r"^struct " + name + r" \{.*?^\};", src, re.M | re.S)
++            assert m, f"struct {name} not found"
++            structs.append(m.group(0))
+         fns = [extract_fn(text, n) for n in (
+             "amtd_locate", "amtd_read_page", "amtd_rcache_invalidate_eb",
+             "amtd_rcache_invalidate_all", "amtd_rcache_get", "amtd_rcache_fill",
+-            "amtd_read_page_cached", "amtd_read", "amtd_isbad")]
++            "amtd_rcache_has", "amtd_classify_read_status", "amtd_read_page_cached", "amtd_read", "amtd_isbad")]
+         classify = (APPLE / "apple_mtd_classify.h").read_text()
+-        code = "\n".join([HEAD, define(text, "AMTD_RCACHE_MAX"), slot, FAKE, classify, *fns, MAIN])
++        code = "\n".join([HEAD, define(text, "AMTD_RCACHE_MAX"), define(text, "AMTD_MAX_BATCH"), *structs, FAKE, classify, *fns, MAIN])
+         with tempfile.TemporaryDirectory() as d:
+             c = Path(d) / "t.c"
+             c.write_text(code)
 -- 
 2.56.1
 

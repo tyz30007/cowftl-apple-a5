@@ -1,0 +1,386 @@
+From a1189d214c40d0eaf086128f6f8c38ada8f04717 Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:57:48 +1100
+Subject: [PATCH] a5 apple_mtd: mtd_raw=N splits the last N eraseblocks off as
+ apple-nand-raw
+
+For a raw-NAND user such as the cowftl FTL: UBI keeps the first part (still
+apple-nand, mtd0), the ubi-only guard samples only that part, and the raw
+part's bad blocks are found lazily.
+
+Tests: test-apple-mtd-raw.py, test-apple-mtd-detach.py.
+---
+ .../files/drivers/mtd/nand/apple/apple_mtd.c  |  76 +++++++-
+ devices/a5/tests/test-apple-mtd-detach.py     |   7 +-
+ devices/a5/tests/test-apple-mtd-raw.py        | 173 ++++++++++++++++++
+ 3 files changed, 250 insertions(+), 6 deletions(-)
+ create mode 100755 devices/a5/tests/test-apple-mtd-raw.py
+
+diff --git a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+index 443f94e..6c4575f 100644
+--- a/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
++++ b/devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c
+@@ -30,12 +30,22 @@
+  * it only when every mapped block is blank or already UBI's (page 0 begins
+  * with the EC header magic): an image booted by mistake on an iPad that still
+  * has iOS then leaves the NAND alone, instead of UBI writing into it.
++ *
++ * mtd_raw=N (area=ftl only) splits the last N eraseblocks off as a second
++ * partition, "apple-nand-raw", for a raw-NAND user such as cowftl; UBI keeps
++ * the first part, still named "apple-nand" and still mtd0.  The ubi-only
++ * guard and its sample look at the UBI part only: the raw part holds another
++ * user's data by design.  Its bad blocks are found lazily, like ubi-fast's.
++ * The split has to match the UBI formatted on the first part.  A kernel or
++ * command line without it on such a NAND sees the raw user's data in the
++ * tail of its sample and, with ubi-only/ubi-fast, refuses to write.
+  */
+ 
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
+@@ -50,6 +60,8 @@
+ #define AMTD_RESERVED_USAGE	0xbff0
+ #define AMTD_MAX_BATCH		16	/* pages per program/scan batch */
+ #define AMTD_RCACHE_MAX		64	/* up to 64 x 16 KiB (1 MiB) page read cache */
++#define AMTD_RAW_MIN		16	/* smallest raw part */
++#define AMTD_UBI_MIN		128	/* smallest UBI part left by mtd_raw */
+ 
+ static char *p_area = "";
+ module_param_named(mtd_area, p_area, charp, 0644);
+@@ -71,6 +83,10 @@ static unsigned int p_limit;
+ module_param_named(mtd_limit, p_limit, uint, 0644);
+ MODULE_PARM_DESC(mtd_limit, "Use at most this many eraseblocks (0 = all), for bring-up");
+ 
++static unsigned int p_raw;
++module_param_named(mtd_raw, p_raw, uint, 0644);
++MODULE_PARM_DESC(mtd_raw, "area=ftl: the last N eraseblocks become partition apple-nand-raw for a raw-NAND user (0 = none)");
++
+ static bool p_verify = true;
+ module_param_named(mtd_verify, p_verify, bool, 0644);
+ MODULE_PARM_DESC(mtd_verify, "Read back every programmed page and compare it");
+@@ -100,6 +116,8 @@ struct amtd {
+ 	unsigned int open_count;
+ 	bool detaching;
+ 	u32 neb;
++	u32 ubi_neb;			/* the UBI part: neb, or neb - mtd_raw */
++	struct mtd_partition parts[2];
+ 	u16 *eb_block;
+ 	u8 *eb_bank;
+ 	unsigned long *bad;
+@@ -133,9 +151,13 @@ bool apple_mtd_attached(void)
+  * mtd_device_unregister(). Track opens under a dedicated leaf spinlock so
+  * we can reject detach with -EBUSY without AB-BA lock inversion.
+  */
++/*
++ * mtdcore passes the device being opened, which is a partition when mtd_raw
++ * splits the master: partitions have no priv, so find the master's.
++ */
+ static int amtd_get_device(struct mtd_info *mtd)
+ {
+-	struct amtd *m = mtd->priv;
++	struct amtd *m = mtd_get_master(mtd)->priv;
+ 	unsigned long flags;
+ 	int ret = 0;
+ 
+@@ -150,7 +172,7 @@ static int amtd_get_device(struct mtd_info *mtd)
+ 
+ static void amtd_put_device(struct mtd_info *mtd)
+ {
+-	struct amtd *m = mtd->priv;
++	struct amtd *m = mtd_get_master(mtd)->priv;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&m->open_lock, flags);
+@@ -472,6 +494,27 @@ static bool amtd_want_fast_check(u32 eb, u32 neb)
+ 	return eb < 64 || (neb > 16 && eb >= neb - 16) || (eb & 63) < 4;
+ }
+ 
++/* The first raw eraseblock (= the UBI part's size), or -EINVAL if raw does not fit. */
++static int amtd_raw_first(u32 neb, u32 raw, u32 *first)
++{
++	if (!raw) {
++		*first = neb;
++		return 0;
++	}
++	if (raw < AMTD_RAW_MIN || raw > neb || neb - raw < AMTD_UBI_MIN)
++		return -EINVAL;
++	*first = neb - raw;
++	return 0;
++}
++
++/* Does the attach scan read eb's page 0 (bad blocks, the ubi-only guard)? */
++static bool amtd_scan_eb(u32 eb, u32 ubi_neb, bool fast)
++{
++	if (eb >= ubi_neb)
++		return false;	/* raw part: its user's data; bad blocks found lazily */
++	return !fast || amtd_want_fast_check(eb, ubi_neb);
++}
++
+ static int amtd_build_map(struct amtd *m)
+ {
+ 	struct sftl *fs;
+@@ -502,6 +545,14 @@ static int amtd_build_map(struct amtd *m)
+ 		ret = -ENOSPC;
+ 		goto out;
+ 	}
++	ret = amtd_raw_first(total, m->ftl_area ? p_raw : 0, &m->ubi_neb);
++	if (ret) {
++		pr_err("apple_mtd: mtd_raw=%u does not fit %u eraseblocks (raw part >= %u, UBI part >= %u)\n",
++		       p_raw, total, AMTD_RAW_MIN, AMTD_UBI_MIN);
++		goto out;
++	}
++	if (m->ubi_neb < total)
++		lazy_isbad = true;	/* the raw part is never scanned at attach */
+ 	m->eb_block = kcalloc(total, sizeof(*m->eb_block), GFP_KERNEL);
+ 	m->eb_bank = kcalloc(total, sizeof(*m->eb_bank), GFP_KERNEL);
+ 	m->bad = bitmap_zalloc(total, GFP_KERNEL);
+@@ -531,11 +582,11 @@ static int amtd_build_map(struct amtd *m)
+ 	 * Scan page 0 using dual-bus overlapped batches (AMTD_MAX_BATCH pages =
+ 	 * both buses active in parallel).  In ubi-fast mode, check the first 64
+ 	 * PEBs + strided/tail sample across all 4 banks and probe remaining bad
+-	 * blocks lazily in amtd_isbad().
++	 * blocks lazily in amtd_isbad().  Only the UBI part is scanned.
+ 	 */
+ 	for (eb = 0; eb <= n; eb++) {
+ 		if (eb < n) {
+-			if (m->fast_scan && !amtd_want_fast_check(eb, n))
++			if (!amtd_scan_eb(eb, m->ubi_neb, m->fast_scan))
+ 				continue;
+ 			batch_eb[bcnt] = eb;
+ 			batch[bcnt] = (struct apple_ppn_read_req) {
+@@ -699,7 +750,19 @@ static int amtd_attach(void)
+ 	m->mtd._block_markbad = amtd_markbad;
+ 	m->mtd._get_device = amtd_get_device;
+ 	m->mtd._put_device = amtd_put_device;
+-	ret = mtd_device_register(&m->mtd, NULL, 0);
++	if (m->ubi_neb < m->neb) {
++		m->parts[0] = (struct mtd_partition) {
++			.name = "apple-nand", .offset = 0,
++			.size = (u64)m->ubi_neb * m->mtd.erasesize,
++		};
++		m->parts[1] = (struct mtd_partition) {
++			.name = "apple-nand-raw", .offset = MTDPART_OFS_APPEND,
++			.size = MTDPART_SIZ_FULL,
++		};
++		ret = mtd_device_register(&m->mtd, m->parts, 2);
++	} else {
++		ret = mtd_device_register(&m->mtd, NULL, 0);
++	}
+ 	if (ret)
+ 		goto err;
+ 	amtd_attached = m;
+@@ -707,6 +770,9 @@ static int amtd_attach(void)
+ 		m->mtd.name, m->neb, m->mtd.erasesize >> 10, m->slc ? "SLC" : "MLC",
+ 		(u32)bitmap_weight(m->bad, m->neb), m->mtd.size >> 20,
+ 		m->writable ? "read-write" : "read-only");
++	if (m->ubi_neb < m->neb)
++		pr_info("apple_mtd: split: apple-nand = eraseblocks 0..%u (UBI), apple-nand-raw = %u..%u\n",
++			m->ubi_neb - 1, m->ubi_neb, m->neb - 1);
+ 	return 0;
+ err:
+ 	amtd_free(m);
+diff --git a/devices/a5/tests/test-apple-mtd-detach.py b/devices/a5/tests/test-apple-mtd-detach.py
+index 9ec0f57..66344de 100755
+--- a/devices/a5/tests/test-apple-mtd-detach.py
++++ b/devices/a5/tests/test-apple-mtd-detach.py
+@@ -46,7 +46,12 @@ typedef int spinlock_t;
+ #define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+ #define WARN_ON(x) (!!(x))
+ 
+-struct mtd_info { void *priv; };
++struct mtd_info { void *priv; struct mtd_info *parent; };
++static struct mtd_info *mtd_get_master(struct mtd_info *mtd) {
++    while (mtd->parent)
++        mtd = mtd->parent;
++    return mtd;
++}
+ struct amtd {
+     struct mtd_info mtd;
+     spinlock_t open_lock;
+diff --git a/devices/a5/tests/test-apple-mtd-raw.py b/devices/a5/tests/test-apple-mtd-raw.py
+new file mode 100755
+index 0000000..013e3b8
+--- /dev/null
++++ b/devices/a5/tests/test-apple-mtd-raw.py
+@@ -0,0 +1,173 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Host test for apple_mtd's mtd_raw split (a raw-NAND partition beside UBI).
++
++Extracts amtd_want_fast_check(), amtd_raw_first(), amtd_scan_eb(),
++amtd_get_device() and amtd_put_device() from apple_mtd.c and checks:
++  1. mtd_raw=0 scans exactly what the driver scanned before the split
++     (same page-0 checks, full and ubi-fast), for many area sizes.
++  2. The split point: raw parts under 16 blocks, larger than the area, or
++     leaving UBI under 128 blocks are refused; valid ones end UBI at neb-raw.
++  3. With a split, no raw eraseblock is ever scanned (the ubi-only guard
++     must not count the raw user's data as foreign), every UBI eraseblock
++     is scanned in full mode, and ubi-fast samples the first 64 and the last
++     16 of the UBI part (not of the whole area).
++  4. Opening a partition (priv NULL, parent = master) counts on the master:
++     mtdcore passes the partition to _get_device, and mtd->priv there would
++     be a NULL dereference in stage 1's ubiattach.
++"""
++import re
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++SRC = ROOT / "patches/files/drivers/mtd/nand/apple/apple_mtd.c"
++
++
++def extract_fn(text: str, name: str) -> str:
++    m = re.search(r"^static [^\n]*\b" + re.escape(name) + r"\(", text, re.M)
++    assert m, f"function {name} not found"
++    start = text.index("{", m.start())
++    end, depth = start + 1, 1
++    while depth:
++        depth += (text[end] == "{") - (text[end] == "}")
++        end += 1
++    return text[m.start():end]
++
++
++def define(text: str, name: str) -> str:
++    m = re.search(r"^#define\s+" + name + r"\s+.*$", text, re.M)
++    assert m, f"#define {name} not found"
++    return m.group(0)
++
++
++HARNESS_HEAD = r"""
++#include <assert.h>
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++typedef uint32_t u32;
++typedef int spinlock_t;
++#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
++#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
++#define WARN_ON(x) (!!(x))
++struct mtd_info { void *priv; struct mtd_info *parent; };
++static struct mtd_info *mtd_get_master(struct mtd_info *mtd) {
++    while (mtd->parent)
++        mtd = mtd->parent;
++    return mtd;
++}
++struct amtd { struct mtd_info mtd; spinlock_t open_lock; unsigned int open_count; bool detaching; };
++/* the scan rule before mtd_raw existed, verbatim from 78e4ea6 */
++static bool old_scans(u32 eb, u32 n, bool fast) {
++    return !(fast && !(eb < 64 || (n > 16 && eb >= n - 16) || (eb & 63) < 4));
++}
++"""
++
++MAIN = r"""
++int main(void) {
++    static const u32 sizes[] = { 1, 16, 17, 63, 64, 65, 127, 128, 129, 200, 1000, 4213, 4214 };
++    u32 i, eb, first;
++    int fast;
++
++    /* 1. no split = the old rule, for every eraseblock */
++    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++        u32 n = sizes[i];
++        assert(amtd_raw_first(n, 0, &first) == 0 && first == n);
++        for (fast = 0; fast < 2; fast++)
++            for (eb = 0; eb < n; eb++)
++                assert(amtd_scan_eb(eb, first, fast) == old_scans(eb, n, fast));
++    }
++
++    /* 2. the split point */
++    assert(amtd_raw_first(4213, 15, &first) == -EINVAL);
++    assert(amtd_raw_first(4213, 16, &first) == 0 && first == 4197);
++    assert(amtd_raw_first(4213, 256, &first) == 0 && first == 3957);
++    assert(amtd_raw_first(4213, 4213 - 128, &first) == 0 && first == 128);
++    assert(amtd_raw_first(4213, 4213 - 127, &first) == -EINVAL);
++    assert(amtd_raw_first(4213, 4213, &first) == -EINVAL);
++    assert(amtd_raw_first(4213, 5000, &first) == -EINVAL);
++    assert(amtd_raw_first(100, 16, &first) == -EINVAL);   /* UBI part would be 84 */
++
++    /* 3. with the 256-block split used on the iPad */
++    assert(amtd_raw_first(4213, 256, &first) == 0);
++    for (eb = first; eb < 4213; eb++)
++        for (fast = 0; fast < 2; fast++)
++            assert(!amtd_scan_eb(eb, first, fast));
++    for (eb = 0; eb < first; eb++)
++        assert(amtd_scan_eb(eb, first, 0));
++    for (eb = 0; eb < 64; eb++)
++        assert(amtd_scan_eb(eb, first, 1));
++    for (eb = first - 16; eb < first; eb++)
++        assert(amtd_scan_eb(eb, first, 1));
++    assert(!amtd_scan_eb(first - 17, first, 1) || ((first - 17) & 63) < 4);
++
++    /* 4. partition opens count on the master */
++    {
++        struct amtd a = {0};
++        struct mtd_info part0 = { .priv = 0, .parent = &a.mtd };
++        struct mtd_info part1 = { .priv = 0, .parent = &a.mtd };
++
++        a.mtd.priv = &a;
++        assert(amtd_get_device(&part0) == 0 && a.open_count == 1);
++        assert(amtd_get_device(&part1) == 0 && a.open_count == 2);
++        amtd_put_device(&a.mtd);   /* mtdcore puts with the master */
++        amtd_put_device(&a.mtd);
++        assert(a.open_count == 0);
++        a.detaching = true;
++        assert(amtd_get_device(&part1) == -ENODEV && a.open_count == 0);
++    }
++    puts("PASS apple_mtd mtd_raw split");
++    return 0;
++}
++"""
++
++
++class AppleMtdRawTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        src = SRC.read_text()
++        harness = HARNESS_HEAD
++        for name in ("AMTD_RAW_MIN", "AMTD_UBI_MIN"):
++            harness += define(src, name) + "\n"
++        for fn in ("amtd_want_fast_check", "amtd_raw_first", "amtd_scan_eb",
++                   "amtd_get_device", "amtd_put_device"):
++            harness += extract_fn(src, fn) + "\n"
++        harness += MAIN
++        cls.tmp = tempfile.TemporaryDirectory()
++        p = Path(cls.tmp.name)
++        (p / "test_raw.c").write_text(harness)
++        cls.exe = p / "test_raw"
++        subprocess.run(
++            ["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
++             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
++             str(p / "test_raw.c"), "-o", str(cls.exe)],
++            check=True,
++        )
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.tmp.cleanup()
++
++    def test_raw_split(self):
++        r = subprocess.run([str(self.exe)], capture_output=True, text=True)
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++
++    def test_old_rule_is_verbatim(self):
++        """The harness's old_scans() must stay the pre-split driver rule."""
++        old = subprocess.run(
++            ["git", "-C", str(ROOT), "show",
++             "78e4ea6:devices/a5/patches/files/drivers/mtd/nand/apple/apple_mtd.c"],
++            capture_output=True, text=True)
++        if old.returncode:
++            self.skipTest("commit 78e4ea6 not available")
++        self.assertIn("if (m->fast_scan && !amtd_want_fast_check(eb, n))", old.stdout)
++        self.assertIn("return eb < 64 || (neb > 16 && eb >= neb - 16) || (eb & 63) < 4;",
++                      old.stdout)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.56.1
+

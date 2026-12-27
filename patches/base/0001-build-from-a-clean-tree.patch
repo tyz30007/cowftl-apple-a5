@@ -1,0 +1,55 @@
+From 2f928ce43e44df337e33762837efd54f2939edf5 Mon Sep 17 00:00:00 2001
+From: tyz30007 <147848907+tyz30007@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:02:10 +1100
+Subject: [PATCH] a5: build from a clean kernel tree again
+
+A kernel tree that has been built in before hides both of these:
+
+- 0014-cpuidle-apple-s5l-s2idle.patch expects "help" where Linux 6.12 has
+  the line below it, so it doesn't apply.
+- apply-kernel-patches.py copies only what is on its list, and the cpuidle
+  and cpufreq drivers, the scaler and the video decoder weren't on it.
+---
+ devices/a5/patches/tree/0014-cpuidle-apple-s5l-s2idle.patch | 2 +-
+ devices/a5/scripts/apply-kernel-patches.py                  | 5 +++++
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/devices/a5/patches/tree/0014-cpuidle-apple-s5l-s2idle.patch b/devices/a5/patches/tree/0014-cpuidle-apple-s5l-s2idle.patch
+index a9c352f..606c285 100644
+--- a/devices/a5/patches/tree/0014-cpuidle-apple-s5l-s2idle.patch
++++ b/devices/a5/patches/tree/0014-cpuidle-apple-s5l-s2idle.patch
+@@ -3,7 +3,7 @@ cpuidle: apple-s5l: Add WFI and s2idle driver for 32-bit Apple S5L SoCs (Orchard
+ --- a/drivers/cpuidle/Kconfig.arm
+ +++ b/drivers/cpuidle/Kconfig.arm
+ @@ -129,4 +129,11 @@ config ARM_QCOM_SPM_CPUIDLE
+- 	help
++ 	  Select this to enable cpuidle for Qualcomm processors.
+  	  The Subsystem Power Manager (SPM) controls low power modes for the
+  	  CPU and L2 cores. It interface with various system drivers to put
+  	  the cores in low power modes.
+diff --git a/devices/a5/scripts/apply-kernel-patches.py b/devices/a5/scripts/apply-kernel-patches.py
+index 218a0d7..0927309 100644
+--- a/devices/a5/scripts/apply-kernel-patches.py
++++ b/devices/a5/scripts/apply-kernel-patches.py
+@@ -33,6 +33,10 @@ PATCHDIR = os.path.join(ROOT, "patches")
+ # New files: (path relative to both patches/files/ and the kernel tree)
+ NEW_FILES = [
+     "arch/arm/include/asm/apple_boot.h",
++    "drivers/cpuidle/cpuidle-apple-s5l.c",
++    "drivers/cpufreq/apple-s5l8940x-cpufreq.c",
++    "drivers/media/platform/apple/apple-m2scaler.c",
++    "drivers/media/platform/apple/apple-m2scaler-filters.h",
+     "arch/arm/mach-apple/Kconfig",
+     "arch/arm/mach-apple/Makefile",
+     "arch/arm/mach-apple/apple.c",
+@@ -78,6 +82,7 @@ NEW_FILES = [
+ # command line).  Its Kconfig/Makefile glue is patches/tree/0003-nand-apple.patch.
+ NEW_DIRS = [
+     "drivers/mtd/nand/apple",
++    "drivers/media/platform/apple/vxd",
+ ]
+ 
+ # Glue edits: (file, anchor substring, text to insert after that line)
+-- 
+2.56.1
+
