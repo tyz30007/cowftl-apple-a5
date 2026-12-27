@@ -34,6 +34,9 @@ struct ftl_sim {
 
 	bool dead;		/* power is off */
 	s64 cut_after;		/* program/erase ops until the cut, -1 = never */
+	const u64 *cut_watch;	/* or: when this counter changes, */
+	u64 cut_seen;		/* from this, */
+	s64 cut_then;		/* that many ops later */
 	u32 fail_prog_page;	/* next program of this page fails */
 	u32 fail_erase_blk;	/* next erase of this block fails */
 	bool fail_erase_all;	/* wedged controller: every erase fails, the
@@ -49,6 +52,7 @@ struct ftl_sim {
 	u32 tear_bytes;		/* mode 1: bytes that land (0 = random) */
 
 	u64 nread, nprog, nerase, violations, ops;
+	u64 nasked;		/* "is it bad?" */
 	u32 prog_count;		/* 32-bit: the modulo above must not need libgcc */
 };
 

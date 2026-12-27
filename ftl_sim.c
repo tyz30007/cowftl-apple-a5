@@ -26,6 +26,14 @@ u8 *ftl_sim_page(struct ftl_sim *sim, u32 page)
 	return sim->mem + (size_t)page * sim->page_size;
 }
 
+/* kvzalloc() refuses more than 2 GiB; the iPad's part of the flash has 7 */
+#ifdef __KERNEL__
+#include <linux/vmalloc.h>
+#define medium_alloc(n)	vzalloc(n)
+#else
+#define medium_alloc(n)	ftl_vzalloc(n)
+#endif
+
 struct ftl_sim *ftl_sim_create(u32 page_size, u32 ppb, u32 nblocks, u32 seed)
 {
 	struct ftl_sim *sim = ftl_vzalloc(sizeof(*sim));
@@ -36,7 +44,7 @@ struct ftl_sim *ftl_sim_create(u32 page_size, u32 ppb, u32 nblocks, u32 seed)
 	sim->page_size = page_size;
 	sim->ppb = ppb;
 	sim->nblocks = nblocks;
-	sim->mem = ftl_vzalloc((size_t)npages * page_size);
+	sim->mem = medium_alloc((size_t)npages * page_size);
 	sim->pstate = ftl_vzalloc(npages);
 	sim->torn_ecc = ftl_vzalloc(npages);
 	sim->next_prog = ftl_vzalloc(sizeof(u32) * nblocks);
@@ -95,6 +103,10 @@ void ftl_sim_set_bad(struct ftl_sim *sim, u32 blk)
 /* true when this program/erase is the one the power cut interrupts */
 static bool sim_cut_now(struct ftl_sim *sim)
 {
+	if (sim->cut_watch && *sim->cut_watch != sim->cut_seen) {
+		sim->cut_watch = NULL;
+		sim->cut_after = sim->cut_then;
+	}
 	if (sim->cut_after < 0)
 		return false;
 	if (sim->cut_after-- > 0)
@@ -253,6 +265,7 @@ static int sim_isbad(void *ctx, u32 blk)
 {
 	struct ftl_sim *sim = ctx;
 
+	sim->nasked++;
 	return sim->bad[blk];
 }
 

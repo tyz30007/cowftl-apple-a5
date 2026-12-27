@@ -113,12 +113,13 @@ struct env {
 	u32 next_ver;
 	u32 hot;		/* workload writes/trims only lbas below this (0 = all) */
 	u32 comp_end;		/* lbas below this get contents that compress */
+	u32 comp_keep;		/* bytes of each that don't (0: 64) */
 	u8 *wbuf, *rbuf;
 };
 
 static void fill(const struct env *e, u32 lba, u32 ver, u8 *b)
 {
-	u32 i, x = lba * 2654435761U ^ ver * 40503U;
+	u32 i, x = lba * 2654435761U ^ ver * 40503U, keep = e->comp_keep ?: 64;
 
 	if (!ver) {
 		memset(b, 0, e->geo.sec_size);
@@ -127,7 +128,7 @@ static void fill(const struct env *e, u32 lba, u32 ver, u8 *b)
 	put_unaligned_le32(lba, b);
 	put_unaligned_le32(ver, b + 4);
 	for (i = 8; i < e->geo.sec_size; i += 4) {
-		if (lba >= e->comp_end || i < 64)
+		if (lba >= e->comp_end || i < keep)
 			x = x * 1103515245U + 12345U;
 		put_unaligned_le32(x, b + i);
 	}
@@ -741,6 +742,7 @@ static int crash_once(const struct crash_cfg *c, s64 cut, s64 mount_cut,
 		ret = workload_step(&e, i);
 		if (ret == -EBADMSG)
 			CHECK(0, "data mismatch before the cut");
+		CHECK(!ret || e.sim->dead, "op %u failed with the power on: %d", i, ret);
 		if (ret)
 			break;
 	}
@@ -824,6 +826,7 @@ static int t_crash_long(const struct crash_cfg *c, u32 crashes)
 			ret = workload_step(&e, i);
 			if (ret == -EBADMSG)
 				CHECK(0, "live mismatch, crash %u", k);
+			CHECK(!ret || e.sim->dead, "crash %u, op %u failed with the power on: %d", k, i, ret);
 			if (ret)
 				break;
 		}
@@ -1060,6 +1063,80 @@ static int t_format_guards(void)
 	CHECK(op_flush(&e) == 0, "flush");
 	CHECK(verify_all(&e) == 0, "verify");
 	env_free(&e);
+	return 0;
+}
+
+/*
+ * A mount asks the driver about the anchors only: on the iPad an answer is a
+ * flash read.  What the volume's own table doesn't know yet is noticed when
+ * the block is to be used, and one whose table can't be read asks for all.
+ */
+static int t_bad_lazy(void)
+{
+	static const struct ftl_params plain = { .memdelta_max = 256 };
+	static const struct ftl_params pre = { .memdelta_max = 256, .pre_erase = true };
+	u32 round;
+
+	for (round = 0; round < 2; round++) {
+		u32 b, x = FTL_BLK_NONE, i, ers, good;
+		struct env e;
+		u64 asked;
+
+		CHECK(env_init(&e, 2048, 16, 400, 512, round ? &pre : &plain, 41 + round) == 0, "init");
+		e.sim->bad[100] = 1;		/* from the factory */
+		CHECK(do_format(&e) == 0, "format");
+		CHECK(e.ftl->bi[100].state == FTL_BS_BAD, "the format asks about every block");
+		CHECK(do_unmount(&e) == 0, "unmount");
+		asked = e.sim->nasked;
+		CHECK(do_mount(&e) == 0, "mount");
+		asked = e.sim->nasked - asked;
+		CHECK(asked <= FTL_ANCHOR_SCAN + 8, "a mount asks about %llu of 400 blocks", (unsigned long long)asked);
+		CHECK(e.ftl->bi[100].state == FTL_BS_BAD && e.ftl->stats.bad_kept == 1, "the table knows the factory's");
+		good = e.ftl->nfree;
+
+		/* the block the allocator takes next goes bad, and only the driver knows */
+		for (b = 0; b < e.geo.nblocks; b++)
+			if (e.ftl->bi[b].state == FTL_BS_FREE &&
+			    (x == FTL_BLK_NONE || e.ftl->bi[b].ec < e.ftl->bi[x].ec))
+				x = b;
+		e.sim->bad[x] = 1;
+		ers = e.sim->blk_erases[x];
+		for (i = 0; i < 2 * e.nsec && !e.ftl->stats.bad_found; i++) {
+			int ret = op_write(&e, rnd_below(e.nsec));
+
+			CHECK(ret == 0, "write %u: %d, %u free, %u in reserve", i, ret, e.ftl->nfree, e.ftl->reserve);
+			if (i % 100 == 0) {
+				CHECK(op_flush(&e) == 0, "flush");
+				mutex_lock(&e.ftl->lock);
+				CHECK(ftl_maintain(e.ftl, true) == 0, "maintain");
+				mutex_unlock(&e.ftl->lock);
+			}
+		}
+		CHECK(e.ftl->bi[x].state == FTL_BS_BAD && e.ftl->stats.bad_found == 1,
+		      "block %u was noticed (%llu found)", x, (unsigned long long)e.ftl->stats.bad_found);
+		for (i = 0; i < 4000; i++)
+			CHECK(op_write(&e, rnd_below(e.nsec)) == 0, "write");
+		CHECK(op_flush(&e) == 0, "flush");
+		CHECK(e.sim->blk_erases[x] == ers && e.ftl->stats.erase_fail == 0,
+		      "nobody tried to erase it (%llu failed)", (unsigned long long)e.ftl->stats.erase_fail);
+		CHECK(verify_all(&e) == 0 && check_structure(&e) == 0, "data and structure");
+		CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+		CHECK(e.ftl->bi[x].state == FTL_BS_BAD && e.ftl->stats.bad_kept == 2, "and it is in the table now");
+		CHECK(e.ftl->nfree <= good, "free blocks");
+
+		/* the table gone: ask about every block, as the format does */
+		CHECK(e.ftl->nr_ec_pages == 1, "one page of it");
+		e.sim->ecc_page = ftl_ppa_page(e.ftl, e.ftl->ec_ppa[0]);
+		do_crash(&e);			/* an unmount would write a new one */
+		ftl_sim_power_on(e.sim);
+		asked = e.sim->nasked;
+		CHECK(do_mount(&e) == 0, "mount without the table");
+		e.sim->ecc_page = ~0U;
+		CHECK(e.sim->nasked - asked >= 392, "asked about %llu of 400", (unsigned long long)(e.sim->nasked - asked));
+		CHECK(e.ftl->bi[100].state == FTL_BS_BAD && e.ftl->bi[x].state == FTL_BS_BAD, "both are out of use");
+		CHECK(verify_all(&e) == 0 && check_structure(&e) == 0, "data and structure without the table");
+		env_free(&e);
+	}
 	return 0;
 }
 
@@ -2920,6 +2997,156 @@ static int t_gather(void)
 	return 0;
 }
 
+/*
+ * A commit of a big tree takes several blocks, and it can come in the middle of
+ * a write that has just looked for free ones.  450 leaves at 32 pages a block
+ * are about 14 blocks a commit; a volume of 5 GiB on the iPad has 2,000 leaves
+ * at 128 pages, 16 blocks.  The volumes of the other tests need one or two.
+ * The last two have data that compresses a little: that has a stream of its own.
+ */
+static const struct ftl_params big_all = {
+	.memdelta_max = 2048, .log_max_blocks = 4, .write_batch = 4,
+	.inline_defer = true, .compress = true, .comp_inline = true,
+	.ext_log = true, .hotcold = true, .dualbus = true, .cbw_gc = true,
+	.zero_elide = true, .pre_erase = true, .fast_cksum = true,
+	.varint_leaves = true, .inc_gc = true, .cascade_codec = true,
+	.cdata_cache = true,
+};
+
+static int big_tree_step(struct env *e)
+{
+	u32 r = rnd_below(1000), lba = rnd_below(e->nsec);
+	int ret;
+
+	if (r < 900)
+		return op_write(e, lba);
+	if (r < 940)
+		return op_write_run(e, lba, min(1 + rnd_below(8), e->nsec - lba), r & 1, false);
+	if (r < 960)
+		return op_trim(e, lba, min(1 + rnd_below(6), e->nsec - lba));
+	if (r < 990)
+		return op_flush(e);
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_maintain(e->ftl, r & 1);
+	mutex_unlock(&e->ftl->lock);
+	return ret;
+}
+
+static int t_big_tree(void)
+{
+	static const struct ftl_params plain = { .memdelta_max = 256 };
+	static const struct ftl_params big_delta = { .memdelta_max = 4096 };
+	/* compression starts at pages of 4 KiB; fixed-size entries make more leaves */
+	static struct ftl_params all_small, bulk;
+	static const struct ftl_params *const pars[] = { &plain, &big_delta, &big_all, &all_small, &bulk };
+	u64 late[2] = { 0 };
+	u32 k, i;
+
+	all_small = big_all;
+	all_small.memdelta_max = 320;
+	all_small.varint_leaves = false;
+	bulk = all_small;
+	bulk.inc_gc = false;
+	bulk.pre_erase = false;
+	for (k = 0; k < ARRAY_SIZE(pars); k++) {
+		u32 low = ~0U, commits = 0, most = 0;
+		struct env e;
+		u64 nodes;
+
+		if (k < 3)
+			CHECK(env_init(&e, 2048, 32, 400, 512, pars[k], 51 + k) == 0, "init");
+		else
+			CHECK(env_init(&e, 4096, 16, 1000, 1024, pars[k], 51 + k) == 0, "init");
+		CHECK(do_format(&e) == 0, "format");
+		if (k >= 3) {
+			CHECK(e.ftl->cmax_slots, "compression is on");
+			e.comp_end = e.nsec;
+			e.comp_keep = 640;
+			for (i = 0; i + 32 <= e.nsec; i += 32)
+				CHECK(op_write_run(&e, i, 32, true, false) == 0, "fill");
+		}
+		for (i = 0; i < 100000; i++) {
+			int ret;
+
+			nodes = e.ftl->stats.prog_node;
+			ret = big_tree_step(&e);
+			CHECK(ret == 0, "volume %u, op %u: %d with %u free, %u in reserve", k, i, ret, e.ftl->nfree,
+			      e.ftl->reserve);
+			nodes = e.ftl->stats.prog_node - nodes;
+			most = max(most, (u32)nodes);
+			low = min(low, e.ftl->nfree);
+		}
+		commits = (u32)e.ftl->stats.commits;
+		late[k >= 3] += e.ftl->stats.late_gc;
+		CHECK(op_flush(&e) == 0 && verify_all(&e) == 0, "volume %u: data", k);
+		CHECK(check_structure(&e) == 0, "volume %u: structure", k);
+		fprintf(stderr, "  big_tree %u: %u sectors, %u commits, up to %u node pages in one write, %u free at least (reserve %u), GC %llu + %llu, %llu late\n",
+			k, e.nsec, commits, most, low, e.ftl->reserve,
+			(unsigned long long)e.ftl->stats.gc_data_blocks,
+			(unsigned long long)e.ftl->stats.gc_node_blocks,
+			(unsigned long long)e.ftl->stats.late_gc);
+		CHECK(most > 3 * e.geo.ppb, "a commit that takes several blocks: %u pages", most);
+		CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+		CHECK(verify_all(&e) == 0 && check_structure(&e) == 0, "volume %u after a remount", k);
+		env_free(&e);
+	}
+	CHECK(late[0] && late[1], "the case to test came %llu times, compressed %llu",
+	      (unsigned long long)late[0], (unsigned long long)late[1]);
+	return 0;
+}
+
+/*
+ * The power goes while such a write is making room: that is rare enough that a
+ * cut at a random moment doesn't meet it, so these wait for it.
+ */
+static int t_crash_big_tree(void)
+{
+	static struct ftl_params all;
+	struct env e;
+	u32 k, i, v;
+	int ret;
+
+	all = big_all;
+	all.memdelta_max = 320;
+	all.varint_leaves = false;
+	for (v = 0; v < 2; v++) {
+		u32 cuts = 0;
+
+		CHECK(env_init(&e, 4096, 16, 1000, 1024, &all, 61 + v) == 0, "init");
+		CHECK(do_format(&e) == 0, "format");
+		CHECK(e.ftl->cmax_slots, "compression is on");
+		e.comp_end = v ? e.nsec : 0;
+		e.comp_keep = 640;
+		for (i = 0; i + 32 <= e.nsec; i += 32)
+			CHECK(op_write_run(&e, i, 32, true, false) == 0, "fill");
+		for (k = 0; k < 16; k++) {
+			e.sim->cut_seen = e.ftl->stats.late_gc;
+			e.sim->cut_then = rnd_below(k % 3 ? 20 : 200);
+			e.sim->cut_watch = &e.ftl->stats.late_gc;
+			for (i = 0; i < 30000; i++) {
+				ret = big_tree_step(&e);
+				CHECK(!ret || e.sim->dead, "volume %u, cut %u, op %u failed with the power on: %d", v, k, i,
+				      ret);
+				if (ret)
+					break;
+			}
+			cuts += e.sim->dead;
+			e.sim->cut_watch = NULL;
+			do_crash(&e);
+			ftl_sim_power_on(e.sim);
+			CHECK(do_mount(&e) == 0, "volume %u, mount after cut %u", v, k);
+			CHECK(verify_crash(&e) == 0, "volume %u, data after cut %u", v, k);
+			CHECK(check_structure(&e) == 0, "volume %u, structure after cut %u", v, k);
+		}
+		CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0 && verify_all(&e) == 0, "volume %u: remount", v);
+		fprintf(stderr, "  crash_big_tree, %s: %u of 16 cuts while a write made room, %llu erases, %llu programs\n",
+			v ? "compressed" : "raw", cuts, (unsigned long long)e.sim->nerase, (unsigned long long)e.sim->nprog);
+		CHECK(cuts >= 12, "enough cuts where they are wanted: %u", cuts);
+		env_free(&e);
+	}
+	return 0;
+}
+
 /* One page of a batch was corrected: its block is rewritten, the other fifteen are not. */
 static int t_batch_flips(void)
 {
@@ -3464,6 +3691,7 @@ static int t_crash_cycle(const struct crash_cfg *c, u32 rounds, u32 post_ops)
 			ret = workload_step(&e, i);
 			if (ret == -EBADMSG)
 				CHECK(0, "live mismatch, round %u", k);
+			CHECK(!ret || e.sim->dead, "round %u, op %u failed with the power on: %d", k, i, ret);
 			if (ret)
 				break;
 		}
@@ -4165,6 +4393,9 @@ static const struct tdef tests[] = {
 	{ "wedged_erase", t_wedged_erase },
 	{ "format_guards", t_format_guards },
 	{ "bad_persist", t_bad_persist },
+	{ "bad_lazy", t_bad_lazy },
+	{ "big_tree", t_big_tree },
+	{ "crash_big_tree", t_crash_big_tree },
 	{ "read_errors", t_read_errors },
 	{ "wear", t_wear },
 	{ "extents", t_extents },

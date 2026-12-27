@@ -55,7 +55,7 @@
 #define FTL_CC_SLOTS		8		/* 8-page (128 KiB) Clock cdata cache */
 #define FTL_VNODE_RESTART_STRIDE 16		/* keys per restart point in VNODE */
 #define FTL_VNODE_MAX_KEYS	4096U		/* upper bound for delta-varint leaf */
-#define FTL_L2P_MAX_SECTORS	524288U		/* flat in-RAM L2P mirror cap (2 GiB) */
+#define FTL_L2P_MAX_SECTORS	2097152U	/* flat in-RAM L2P mirror cap (8 GiB, 8 MiB of RAM) */
 #define FTL_BATCH_PAGES		8		/* max pages per multi-page read batch */
 #define FTL_WRITE_BATCH_MAX	4		/* max pages per multi-page write batch */
 #define FTL_COLD_STRIPE_PAGES	4		/* pages per bus stripe on dual-bus */
@@ -402,6 +402,8 @@ struct ftl_stats {
 	u64 replayed, log_barriers, scrub_marks, prog_fail, erase_fail;
 	u64 nc_hit, nc_miss, walk_p2l;
 	u64 prog_mark, bad_kept;	/* free-block markers; bad blocks from the EC table */
+	u64 bad_found;			/* found bad when they were to be used */
+	u64 late_gc;			/* GC in the middle of a write: a commit took the blocks */
 	u64 wl_moves;			/* blocks relocated by static wear levelling */
 	u64 log_inline, inline_secs;	/* log pages with inline data, sectors in them */
 	u64 evac_pages;			/* user pages a commit wrote to move inline data */

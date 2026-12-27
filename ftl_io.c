@@ -781,6 +781,28 @@ static int stream_write_pages(struct ftl *ftl, int sid, bool reserve,
 	return 0;
 }
 
+/*
+ * A user stream is about to open a block.  Its caller looked for free ones
+ * (ftl_user_space_sid()), but a commit since then has taken what it needs: in a
+ * small volume less than a block, with a tree of thousands of leaves a dozen
+ * and more.  That must not turn into -ENOSPC for a write while there is enough
+ * to collect.  GC may commit too, and it leaves entries in the log page: the
+ * caller has to look at both again.  None of GC's buffers is the caller's.
+ */
+static int user_space_again(struct ftl *ftl)
+{
+	int ret;
+
+	if (ftl->nfree > ftl->reserve)
+		return 0;
+	ftl->stats.late_gc++;
+	ret = ftl_ensure_free(ftl);
+	return ret == -ENOSPC && ftl->nfree > ftl->reserve ? 0 : ret;
+}
+
+/* How often a write looks again before it believes that there is no space. */
+#define FTL_SPACE_TRIES		16
+
 /* Program up to @max_slots slots from the front of @s and apply mappings. */
 static int stream_program_chunk(struct ftl *ftl, int sid, u32 count)
 {
@@ -789,16 +811,25 @@ static int stream_program_chunk(struct ftl *ftl, int sid, u32 count)
 	u32 npages = DIV_ROUND_UP(count, g->spp);
 	u32 pad_end = npages * g->spp;
 	u64 commits = ftl->stats.commits;
-	u32 i, page;
+	u32 i, page, tries;
 	int ret;
 
 	if (!count)
 		return 0;
-	ret = ftl_log_make_room(ftl, count);
-	if (ret)
-		return ret;
-	if (sid == FTL_ST_USER && ftl->stats.commits != commits)
-		return 0;	/* it wrote them out; callers look at what is left */
+	for (tries = 0; ; tries++) {
+		ret = ftl_log_make_room(ftl, count);
+		if (ret)
+			return ret;
+		if (sid == FTL_ST_USER && ftl->stats.commits != commits)
+			return 0;	/* it wrote them out; callers look at what is left */
+		if (!sid_is_user_stream(sid) || ftl->nfree > ftl->reserve ||
+		    (s->blk != FTL_BLK_NONE && s->next_page + npages <= g->ppb - 1) ||
+		    tries == FTL_SPACE_TRIES)
+			break;
+		ret = user_space_again(ftl);
+		if (ret)
+			return ret;
+	}
 	for (i = count; i < pad_end; i++)
 		memset(s->buf + (size_t)i * g->sec_size, 0, g->sec_size);
 
@@ -1012,7 +1043,7 @@ int ftl_cstream_program(struct ftl *ftl, int csid)
 	struct ftl_cstream *cs = &ftl->cst[csid];
 	const struct ftl_geo *g = &ftl->geo;
 	bool reserve = (csid != FTL_CST_USER);
-	u32 p, i, rem = 0;
+	u32 p, i, rem = 0, looked = 0;
 	int ret;
 
 	if (!cs->nslots)
@@ -1069,6 +1100,7 @@ int ftl_cstream_program(struct ftl *ftl, int csid)
 		u32 p_off[FTL_WRITE_BATCH_MAX];
 		u32 pvec[FTL_WRITE_BATCH_MAX];
 		u32 chunk, chunk_slots, l, tries = 0;
+		bool open;
 
 		/* If only 1 free block above reserve remains and both twin lanes
 		 * would need a fresh open block, gracefully fall back to lane 0. */
@@ -1113,6 +1145,19 @@ assign_lanes:
 		ret = ftl_log_make_room(ftl, chunk_slots);
 		if (ret)
 			return ret;
+		open = false;
+		for (l = 0; l < lanes; l++)
+			open |= used[l] && (cs->blk[l] == FTL_BLK_NONE ||
+					    cs->next_page[l] + used[l] > max_blk_pgs);
+		if (!reserve && open && ftl->nfree <= ftl->reserve &&
+		    looked < FTL_SPACE_TRIES) {
+			ret = user_space_again(ftl);
+			if (ret)
+				return ret;
+			looked++;
+			continue;	/* the same pages, all decisions again */
+		}
+		looked = 0;
 
 		for (;;) {
 			for (l = 0; l < lanes; l++) {

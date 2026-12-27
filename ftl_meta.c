@@ -468,6 +468,11 @@ void ftl_set_ro(struct ftl *ftl, int err, const char *why)
 
 /* ---- blocks ----------------------------------------------------------------- */
 
+static bool blk_isbad(struct ftl *ftl, u32 blk)
+{
+	return ftl->ops->isbad && ftl->ops->isbad(ftl->ctx, blk) > 0;
+}
+
 static void blk_mark_bad(struct ftl *ftl, u32 blk)
 {
 	if (ftl->ops->markbad)
@@ -546,6 +551,13 @@ static int blk_alloc(struct ftl *ftl, u8 state, u8 kind, bool may_use_reserve,
 		}
 
 		ftl->nfree--;
+		/* went bad after the last commit that could say so: see scan_blocks() */
+		if (ftl->bi[best].state != FTL_BS_ERASED && blk_isbad(ftl, best)) {
+			ftl_blk_set_state(ftl, best, FTL_BS_BAD);
+			ftl->bi[best].kind = FTL_BK_NONE;
+			ftl->stats.bad_found++;
+			continue;
+		}
 		if (ftl->bi[best].state == FTL_BS_ERASED) {
 			ftl->nerased--;
 			for (i = 0; i < failures; i++)
@@ -648,6 +660,8 @@ int ftl_pre_erase_one(struct ftl *ftl)
 		best = best_any;
 	if (best == FTL_BLK_NONE)
 		return 0;
+	if (blk_isbad(ftl, best))
+		return 0;	/* blk_alloc() takes it out when it gets there */
 	ftl_cc_invalidate_blk(ftl, best);
 	ftl_mvcc_enter(ftl);
 	ret = ftl_nand_erase(ftl, best);
@@ -1336,14 +1350,19 @@ static void reset_ram_state(struct ftl *ftl)
 	memset(&ftl->stats, 0, sizeof(ftl->stats));
 }
 
-/* Bad blocks; every good block in 0..7 is reserved for the anchors. */
-static int scan_blocks(struct ftl *ftl, u32 *good)
+/*
+ * Bad blocks; every good block in 0..7 is reserved for the anchors.  A mount
+ * asks the driver about those only (@all is false).  An answer can cost a
+ * flash read (on the iPad 1 ms, 3 s for a volume of 3000 blocks), and the
+ * erase-count table has known the bad blocks since the format.  Any other
+ * block is asked about when it is taken into use: blk_alloc().
+ */
+static int scan_blocks(struct ftl *ftl, bool all)
 {
 	u32 b, na = 0;
 
-	*good = 0;
 	for (b = 0; b < ftl->geo.nblocks; b++) {
-		if (ftl->ops->isbad && ftl->ops->isbad(ftl->ctx, b) > 0) {
+		if ((all || b < FTL_ANCHOR_SCAN) && blk_isbad(ftl, b)) {
 			ftl_blk_set_state(ftl, b, FTL_BS_BAD);
 			continue;
 		}
@@ -1354,9 +1373,18 @@ static int scan_blocks(struct ftl *ftl, u32 *good)
 			continue;
 		}
 		ftl_blk_set_state(ftl, b, FTL_BS_FREE);
-		(*good)++;
 	}
 	return na == 2 ? 0 : -ENODEV;
+}
+
+/* Blocks that can hold data: all but the anchors and the bad ones. */
+static u32 count_good(const struct ftl *ftl)
+{
+	u32 b, n = 0;
+
+	for (b = FTL_ANCHOR_SCAN; b < ftl->geo.nblocks; b++)
+		n += ftl->bi[b].state != FTL_BS_BAD;
+	return n;
 }
 
 /*
@@ -1460,9 +1488,10 @@ int ftl_format(struct ftl *ftl)
 
 	lockdep_assert_held(&ftl->lock);
 	reset_ram_state(ftl);
-	ret = scan_blocks(ftl, &good);
+	ret = scan_blocks(ftl, true);
 	if (ret)
 		return ret;
+	good = count_good(ftl);
 	ret = check_not_ubi(ftl);
 	if (ret)
 		return ret;
@@ -1580,6 +1609,12 @@ static int load_ec_pages(struct ftl *ftl)
 				  ftl->pg_b, ftl->geo.page_size) < 0 ||
 		    !ftl_hdr_check(ftl, pg, FTL_MAGIC_EC)) {
 			pr_warn("erase-count page %u unreadable, wear data lost\n", i);
+			/* it also said which blocks are bad: ask the driver */
+			first = i * ec_per_page(ftl);
+			for (j = 0; j < ec_per_page(ftl) && first + j < ftl->geo.nblocks; j++)
+				if (ftl->bi[first + j].state == FTL_BS_FREE &&
+				    blk_isbad(ftl, first + j))
+					ftl_blk_set_state(ftl, first + j, FTL_BS_BAD);
 			continue;
 		}
 		first = get_unaligned_le32(pg + FTL_H_W0);
@@ -1640,7 +1675,7 @@ int ftl_mount(struct ftl *ftl)
 
 	lockdep_assert_held(&ftl->lock);
 	reset_ram_state(ftl);
-	ret = scan_blocks(ftl, &good);
+	ret = scan_blocks(ftl, false);
 	if (ret)
 		return ret;
 	ret = find_super(ftl, &sb);
@@ -1765,6 +1800,7 @@ int ftl_mount(struct ftl *ftl)
 	/* size_volume() only recomputes the reserve here */
 	i = ftl->par.user_sectors;
 	ftl->par.user_sectors = ftl->user_sectors;
+	good = count_good(ftl);
 	size_volume(ftl, good, &b);
 	ftl->par.user_sectors = i;
 

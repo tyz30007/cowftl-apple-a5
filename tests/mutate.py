@@ -25,7 +25,7 @@ TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
          "ec_after_crash", "ec_anchor", "ec_crash_long", "inline_flush", "inline_prog_fail",
          "format_upgrade", "crash_sweep_mount", "v6_batch_space",
          "nested_commit_gc", "nested_commit_flush", "nested_commit_pre_evac",
-         "log_fail", "batch_read_log", "gather", "batch_flips"]
+         "log_fail", "batch_read_log", "gather", "batch_flips", "bad_lazy"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -215,9 +215,9 @@ MUTATIONS = {
         "a long read takes a log page for a packed data page: I/O error for good data"),
     # a log page that fails inside a batch: one mutation for each place that has to know
     "log-fail-in-batch": ("ftl_io.c",
-        "\tret = ftl_log_make_room(ftl, count);\n\tif (ret)\n\t\treturn ret;\n"
-        "\tif (sid == FTL_ST_USER && ftl->stats.commits != commits)\n\t\treturn 0;",
-        "\tif (commits > ftl->stats.commits)\n\t\treturn 0;",
+        "\t\tret = ftl_log_make_room(ftl, count);\n\t\tif (ret)\n\t\t\treturn ret;\n"
+        "\t\tif (sid == FTL_ST_USER && ftl->stats.commits != commits)\n\t\t\treturn 0;",
+        "\t\tif (commits > ftl->stats.commits)\n\t\t\treturn 0;",
         "the commit that replaces a failed log page programs the user's batch a second time"),
     "log-fail-in-gc-batch": ("ftl_io.c",
         "\tret = ftl_log_make_room(ftl, count);",
@@ -247,7 +247,30 @@ MUTATIONS = {
         "\tint ret = 0;\n\n\tfor (i = 0; i < npages; i++)\n\t\tif (ftl->bi[pages[i] / g->ppb].flags & FTL_BF_SCRUB)\n\t\t\treturn 0;",
         "\tint ret = 0;\n\n\tfor (i = 0; i < npages; i++) {\n\t\tftl->bi[pages[i] / g->ppb].flags |= FTL_BF_SCRUB;\n\t\tftl->stats.scrub_marks++;\n\t}\n\treturn 0;",
         "one corrected page has every block of its batch rewritten"),
+    "bad-lazy-alloc": ("ftl_meta.c",
+        "\t\tif (ftl->bi[best].state != FTL_BS_ERASED && blk_isbad(ftl, best)) {",
+        "\t\tif (0) {",
+        "a block the driver calls bad is erased all the same"),
+    "bad-lazy-pre": ("ftl_meta.c",
+        "\tif (blk_isbad(ftl, best))\n\t\treturn 0;",
+        "\tif (0)\n\t\treturn 0;",
+        "the same when blocks are erased ahead"),
+    "bad-lazy-table": ("ftl_meta.c",
+        "\t\t\t\tif (ftl->bi[first + j].state == FTL_BS_FREE &&\n\t\t\t\t    blk_isbad(ftl, first + j))",
+        "\t\t\t\tif (0)",
+        "with the erase-count table unreadable nobody knows the bad blocks"),
+    "late-gc-raw": ("ftl_io.c",
+        "\t\tif (!sid_is_user_stream(sid) || ftl->nfree > ftl->reserve ||",
+        "\t\tif (1 ||",
+        "a write fails for lack of space when a commit in it took the free blocks"),
+    "late-gc-comp": ("ftl_io.c",
+        "\t\tif (!reserve && open && ftl->nfree <= ftl->reserve &&",
+        "\t\tif (0 &&",
+        "the same for data that is compressed"),
 }
+
+# mutations that need a longer test than TESTS has
+SLOW = {"late-gc-raw": ["big_tree"], "late-gc-comp": ["big_tree"]}
 
 
 def run(cmd, cwd, timeout):
@@ -281,7 +304,7 @@ def main():
                 continue
             t0 = time.time()
             try:
-                rc, out = run(["./t"] + TESTS, d, 900)
+                rc, out = run(["./t"] + SLOW.get(name, TESTS), d, 900)
             except subprocess.TimeoutExpired:
                 rc, out = 124, "timeout"
             failed = [l.split()[3] for l in out.splitlines() if l.startswith("[ FAIL ]")]

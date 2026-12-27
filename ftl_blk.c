@@ -1840,10 +1840,11 @@ static int stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "erases %llu (fail %llu) commits %llu gc data %llu node %llu moved %llu walk_p2l %llu\n",
 		   s->erases, s->erase_fail, s->commits, s->gc_data_blocks,
 		   s->gc_node_blocks, s->gc_moved, s->walk_p2l);
-	seq_printf(m, "replayed %llu barriers %llu scrub %llu ncache hit %llu miss %llu\n",
-		   s->replayed, s->log_barriers, s->scrub_marks, s->nc_hit, s->nc_miss);
-	seq_printf(m, "free-block markers %llu, bad blocks kept from the EC table %llu\n",
-		   s->prog_mark, s->bad_kept);
+	seq_printf(m, "replayed %llu barriers %llu scrub %llu ncache hit %llu miss %llu late gc %llu\n",
+		   s->replayed, s->log_barriers, s->scrub_marks, s->nc_hit, s->nc_miss,
+		   s->late_gc);
+	seq_printf(m, "free-block markers %llu, bad blocks kept from the EC table %llu, found later %llu\n",
+		   s->prog_mark, s->bad_kept, s->bad_found);
 	wear_cold = wear_hi = 0;
 	ftl_wear_range(ftl, &wear_blk, &wear_cold, &wear_hi);
 	seq_printf(m, "wear levelling: %llu blocks moved, spread limit %u, closed ec %u..%u\n",
