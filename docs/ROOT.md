@@ -28,7 +28,7 @@ Three things stand in the way of that mistake. They are a net, not a permission:
 
 - The NAND driver looks at a sample of the blocks and refuses to write when one of them holds data that isn't UBI's (`apple_ftl.mtd_confirm=ubi-fast`).
 - For the opposite case, a new kernel on a flash that is still split the old way, stage 1 looks for UBI's blocks at the start of cowftl's part and attaches nothing if it finds one.
-- The author's `update-boot-slot` refuses a kernel set that splits the flash differently from the running kernel. **The version published in `ipad-mini1-linux` doesn't do that yet** (27 Dec 2026).
+- [`update-boot-slot`](https://github.com/tyz30007/ipad-mini1-linux/blob/main/m1n1-stage1/update-boot-slot.sh) from `ipad-mini1-linux` refuses a kernel set that splits the flash differently from the running kernel. **Older copies don't:** one that does has the word `P105_ALLOW_OTHER_SPLIT` in it. It compares only the number in the set's `cmdline`, so it can't tell whether the set's kernel can split the flash at all.
 
 ## How it starts
 
