@@ -37,6 +37,7 @@
 #include <linux/bio.h>
 #include <linux/ioprio.h>
 #include <linux/backing-dev.h>
+#include <linux/shrinker.h>
 #include <linux/mtd/mtd.h>
 #if __has_include(<linux/mtd/apple_mtd.h>)
 #include <linux/mtd/apple_mtd.h>
@@ -157,7 +158,11 @@ MODULE_PARM_DESC(cascade_codec, "v6: DuckDB cascading CONST/ZTRIM/LZ4/RAW codecs
 
 static bool p_cdata_cache = true;
 module_param_named(cdata_cache, p_cdata_cache, bool, 0444);
-MODULE_PARM_DESC(cdata_cache, "v6: 8-page (128 KiB) scan-resistant Clock compressed-page cache");
+MODULE_PARM_DESC(cdata_cache, "v6: scan-resistant Clock page cache");
+
+static unsigned int p_cdata_cache_pages = 256;
+module_param_named(cdata_cache_pages, p_cdata_cache_pages, uint, 0444);
+MODULE_PARM_DESC(cdata_cache_pages, "Max NAND pages in cowftl shrinker-backed page cache (default 256 = 4 MiB)");
 
 static bool p_morsel = true;
 module_param_named(morsel, p_morsel, bool, 0444);
@@ -226,6 +231,10 @@ struct cowftl_gather {
 	u32 bus_pgs[2];		/* of npgs: twin blocks are on different buses */
 	atomic_t next;		/* unit to unpack next: whichever core is free takes it */
 	u32 pgs[COWFTL_GATHER_PGS];
+	u32 miss_pgs[COWFTL_GATHER_PGS];
+	u32 hit_slot[COWFTL_GATHER_PGS];
+	u8 miss_idx[COWFTL_GATHER_PGS];
+	u8 hit_idx[COWFTL_GATHER_PGS];
 	struct cowftl_gsec *secs;
 	struct cowftl_greq *reqs;
 	struct cowftl_gunit *units;
@@ -278,10 +287,60 @@ struct cowftl_dev {
 	struct cowftl_gather *gather;	/* two: one is unpacked while the other is read */
 	u32 gather_cur;
 	u32 gather_passed;	/* batches made since the oldest request could have gone */
+	struct shrinker *cc_shrinker;
 	struct dentry *dbg;
 };
 
 static struct cowftl_dev *cowftl;
+
+static int checkpoint_set(const char *val, const struct kernel_param *kp)
+{
+	int n, ret = kstrtoint(val, 0, &n);
+	struct cowftl_dev *dev = cowftl;
+
+	if (ret)
+		return ret;
+	if (!n)
+		return 0;
+	if (!dev || !dev->ftl)
+		return -ENODEV;
+	flush_workqueue(dev->wq);
+	mutex_lock(&dev->ftl->lock);
+	ret = ftl_flush(dev->ftl);
+	if (!ret && (dev->ftl->md.n || dev->ftl->log.nent ||
+		     dev->ftl->log.next_page || dev->ftl->log.nblocks > 1))
+		ret = ftl_commit(dev->ftl);
+	if (!ret)
+		dev->dirty = false;
+	mutex_unlock(&dev->ftl->lock);
+	return ret;
+}
+
+static int checkpoint_get(char *buf, const struct kernel_param *kp)
+{
+	struct cowftl_dev *dev = cowftl;
+	u32 md, nent, next_pg, nblks;
+	u64 sb_seq;
+
+	if (!dev || !dev->ftl)
+		return sysfs_emit(buf, "none\n");
+	mutex_lock(&dev->ftl->lock);
+	md = dev->ftl->md.n;
+	nent = dev->ftl->log.nent;
+	next_pg = dev->ftl->log.next_page;
+	nblks = dev->ftl->log.nblocks;
+	sb_seq = dev->ftl->sb_seq;
+	mutex_unlock(&dev->ftl->lock);
+	return sysfs_emit(buf, "md=%u log_nent=%u log_pg=%u log_blks=%u sb_seq=%llu\n",
+			  md, nent, next_pg, nblks, (unsigned long long)sb_seq);
+}
+
+static const struct kernel_param_ops checkpoint_ops = {
+	.set = checkpoint_set,
+	.get = checkpoint_get,
+};
+module_param_cb(checkpoint, &checkpoint_ops, NULL, 0600);
+MODULE_PARM_DESC(checkpoint, "Write 1 to flush and commit the WAL cleanly (0-replay shutdown)");
 
 /* ---- raw page layer: MTD ------------------------------------------------------ */
 
@@ -1443,8 +1502,48 @@ static bool cowftl_gather_reads(struct cowftl_dev *dev, struct bio_list *batch)
 		mutex_unlock(&ftl->lock);
 		return false;
 	}
-	if (g->npgs)
-		ret = ftl_nand_read_pages_vec(ftl, g->pgs, g->npgs, g->buf);
+	if (g->npgs) {
+		u32 nmiss = 0, nhit = 0, k;
+		u32 pg_sz = ftl->geo.page_size;
+
+		if (ftl->cc && ftl->cc_n) {
+			for (i = 0; i < g->npgs; i++) {
+				u32 sl = 0;
+
+				if (ftl_cc_lookup_pin(ftl, g->pgs[i], &sl)) {
+					g->hit_idx[nhit] = (u8)i;
+					g->hit_slot[nhit++] = sl;
+				} else {
+					g->miss_pgs[nmiss] = g->pgs[i];
+					g->miss_idx[nmiss++] = (u8)i;
+				}
+			}
+			if (nmiss) {
+				ret = ftl_nand_read_pages_vec(ftl, g->miss_pgs, nmiss, g->buf);
+				if (ret >= 0) {
+					for (k = nmiss; k-- > 0; ) {
+						u32 midx = g->miss_idx[k];
+						u8 *dst = g->buf + (size_t)midx * pg_sz;
+
+						if (midx != k)
+							memmove(dst, g->buf + (size_t)k * pg_sz, pg_sz);
+						ftl_cc_insert(ftl, g->miss_pgs[k], dst);
+					}
+					ftl->stats.cc_miss += nmiss;
+				}
+			}
+			for (k = 0; k < nhit; k++) {
+				u32 sl = g->hit_slot[k];
+
+				if (ret >= 0 && ftl->cc[sl].data)
+					memcpy(g->buf + (size_t)g->hit_idx[k] * pg_sz,
+					       ftl->cc[sl].data, pg_sz);
+				ftl_cc_unpin(ftl, sl);
+			}
+		} else {
+			ret = ftl_nand_read_pages_vec(ftl, g->pgs, g->npgs, g->buf);
+		}
+	}
 	ftl->stats.gathers++;
 	ftl->stats.gather_pgs += g->npgs;
 	ftl->stats.gather_reqs += g->nreqs;
@@ -1674,6 +1773,29 @@ static void cowftl_io_work(struct work_struct *work)
 			int fret;
 			blk_status_t fsts;
 			struct bio *fb;
+			u32 drained = 0;
+
+			/* Adaptive group-commit: drain any newly arrived write bios
+			 * so concurrent fsyncs share a single ftl_flush(). */
+			spin_lock_irq(&dev->qlock);
+			while (drained < 16 && !bio_list_empty(&dev->bios) &&
+			       bio_op(bio_list_peek(&dev->bios)) == REQ_OP_WRITE) {
+				bio_list_add(&batch, bio_list_pop(&dev->bios));
+				drained++;
+			}
+			spin_unlock_irq(&dev->qlock);
+			while ((fb = bio_list_pop(&batch)) != NULL) {
+				bool is_fwr = (fb->bi_opf & (REQ_PREFLUSH | REQ_FUA)) != 0;
+				blk_status_t sts;
+
+				mutex_lock(&dev->ftl->lock);
+				sts = cowftl_do_bio(dev, fb, is_fwr);
+				mutex_unlock(&dev->ftl->lock);
+				if (is_fwr && !sts)
+					bio_list_add(&pending_flush, fb);
+				else
+					cowftl_end_bio(fb, sts);
+			}
 
 			mutex_lock(&dev->ftl->lock);
 			fret = ftl_flush(dev->ftl);
@@ -1909,6 +2031,7 @@ static int cowftl_open_ftl(struct cowftl_dev *dev)
 		.inc_gc = p_inc_gc,
 		.cascade_codec = p_cascade_codec,
 		.cdata_cache = p_cdata_cache,
+		.cdata_cache_pages = p_cdata_cache_pages,
 	};
 	struct ftl_geo geo;
 	u32 sec;
@@ -2066,8 +2189,33 @@ static void gather_alloc(struct cowftl_dev *dev)
 	}
 }
 
+static unsigned long cowftl_cc_count(struct shrinker *s,
+				     struct shrink_control *sc)
+{
+	struct cowftl_dev *dev = s->private_data;
+
+	return ftl_cc_count_reclaimable(dev->ftl);
+}
+
+static unsigned long cowftl_cc_scan(struct shrinker *s,
+				    struct shrink_control *sc)
+{
+	struct cowftl_dev *dev = s->private_data;
+	unsigned long freed;
+
+	if (!mutex_trylock(&dev->ftl->lock))
+		return SHRINK_STOP;
+	freed = ftl_cc_shrink(dev->ftl, sc->nr_to_scan);
+	mutex_unlock(&dev->ftl->lock);
+	return freed;
+}
+
 static void cowftl_free(struct cowftl_dev *dev)
 {
+	if (dev->cc_shrinker) {
+		shrinker_free(dev->cc_shrinker);
+		dev->cc_shrinker = NULL;
+	}
 	if (dev->bg_wq)
 		destroy_workqueue(dev->bg_wq);
 	if (dev->wq)
@@ -2155,6 +2303,17 @@ static int __init cowftl_init(void)
 	}
 	if (dev->pipe_wq && dev->ftl->l2p)
 		gather_alloc(dev);
+	if (dev->ftl->cc && dev->ftl->cc_n > dev->ftl->cc_fixed) {
+		dev->cc_shrinker = shrinker_alloc(0, "cowftl-cdata-cache");
+		if (dev->cc_shrinker) {
+			dev->cc_shrinker->count_objects = cowftl_cc_count;
+			dev->cc_shrinker->scan_objects = cowftl_cc_scan;
+			dev->cc_shrinker->seeks = 0;
+			dev->cc_shrinker->batch = 32;
+			dev->cc_shrinker->private_data = dev;
+			shrinker_register(dev->cc_shrinker);
+		}
+	}
 	ret = cowftl_add_disk(dev);
 	if (ret)
 		goto err_unmount;

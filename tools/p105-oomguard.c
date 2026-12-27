@@ -171,12 +171,51 @@ static pid_t pick_victim(char *out_comm, size_t comm_sz, uint32_t *out_rss)
 	return best_pid;
 }
 
+static void write_str_file(const char *path, const char *s)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t n = write(fd, s, strlen(s));
+		(void)n;
+		close(fd);
+	}
+}
+
 static void log_kmsg(const char *msg)
 {
-	int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
-	if (fd >= 0) {
-		(void)write(fd, msg, strlen(msg));
-		close(fd);
+	write_str_file("/dev/kmsg", msg);
+}
+
+/*
+ * Trigger zram0 zstd recompression of cold/huge lz4 pages.
+ * Two-phase idle cycle: mark pages idle, then 60 s later recompress pages
+ * that stayed untouched (plus huge pages immediately under memory warning).
+ */
+static void maybe_recompress_zram(const struct mem_stats *m, time_t now,
+				  time_t *last_mark, time_t *last_recomp,
+				  int *marked)
+{
+	uint32_t swap_used = (m->swap_total_kib > m->swap_free_kib) ?
+			     (m->swap_total_kib - m->swap_free_kib) : 0;
+	if (swap_used < 8u * 1024u)
+		return;
+	if (m->avail_kib < WARN_AVAIL_KIB && (now - *last_recomp) >= 30) {
+		write_str_file("/sys/block/zram0/recompress", "type=huge\n");
+		if (*marked && (now - *last_mark) >= 15) {
+			write_str_file("/sys/block/zram0/recompress", "type=idle\n");
+			*marked = 0;
+		}
+		*last_recomp = now;
+		return;
+	}
+	if (!*marked && (now - *last_recomp) >= 60) {
+		write_str_file("/sys/block/zram0/idle", "all\n");
+		*last_mark = now;
+		*marked = 1;
+	} else if (*marked && (now - *last_mark) >= 60) {
+		write_str_file("/sys/block/zram0/recompress", "type=idle\n");
+		*last_recomp = now;
+		*marked = 0;
 	}
 }
 
@@ -226,11 +265,7 @@ int main(int argc, char **argv)
 	}
 
 	/* Protect ourselves from kernel OOM killer */
-	int ofd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
-	if (ofd >= 0) {
-		(void)write(ofd, "-900\n", 5);
-		close(ofd);
-	}
+	write_str_file("/proc/self/oom_score_adj", "-900\n");
 	setpriority(PRIO_PROCESS, 0, -5);
 	signal(SIGTERM, on_sig);
 	signal(SIGINT, on_sig);
@@ -239,6 +274,8 @@ int main(int argc, char **argv)
 	uint32_t kills = 0;
 	char last_killed[96] = "";
 	int tick = 0;
+	time_t last_mark = 0, last_recomp = 0;
+	int zram_marked = 0;
 
 	if (read_meminfo(&m) == 0)
 		write_status(&m, kills, last_killed);
@@ -270,8 +307,11 @@ int main(int argc, char **argv)
 					if (read_meminfo(&m) == 0)
 						write_status(&m, kills, last_killed);
 				}
-			} else if ((tick++ % 30) == 0) {
-				write_status(&m, kills, last_killed);
+			} else {
+				maybe_recompress_zram(&m, time(NULL), &last_mark,
+						      &last_recomp, &zram_marked);
+				if ((tick++ % 30) == 0)
+					write_status(&m, kills, last_killed);
 			}
 			usleep(m.avail_kib < WARN_AVAIL_KIB ? 500000u : 2000000u);
 		} else {

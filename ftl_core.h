@@ -222,7 +222,8 @@ struct ftl_params {
 	bool varint_leaves;	/* v5: SQLite delta-varint B-tree leaves w/ restarts */
 	bool inc_gc;		/* v5: SQLite incremental partial-block GC */
 	bool cascade_codec;	/* v6: DuckDB cascading CONST/ZTRIM/LZ4/RAW codecs */
-	bool cdata_cache;	/* v6: 8-page (128 KiB) Clock compressed-page cache */
+	bool cdata_cache;	/* v6: scan-resistant Clock page cache */
+	u32 cdata_cache_pages;	/* page cache cap (0 = FTL_CC_SLOTS = 8) */
 };
 
 /* ---- RAM structures ------------------------------------------------------ */
@@ -345,11 +346,12 @@ struct ftl_blkinfo {
 	u8 flags;
 };
 
-/* 8-page (128 KiB) Clock scan-resistant compressed-page cache */
+/* Scan-resistant Clock page cache (fixed + reclaimable dynamic slots) */
 struct ftl_cc_ent {
 	u32 page;
-	u8 ref;
-	u8 *data;	/* DMA buffer, one NAND page */
+	u8 ref;		/* 0 = evictable, 1 = recent, 2 = pinned during gather */
+	u8 dyn;		/* 1 = __get_free_pages reclaimable kernel slot */
+	u8 *data;	/* one NAND page, or NULL when dynamic slot not allocated */
 };
 
 struct ftl_kv {
@@ -545,9 +547,11 @@ struct ftl {
 	struct ftl_ncache_ent *nc;
 	u32 nc_n, nc_clock;
 
-	/* 8-page Clock scan-resistant compressed-page cache */
+	/* Hash-indexed Clock page cache (fixed + shrinker-backed dynamic slots) */
 	struct ftl_cc_ent *cc;
-	u32 cc_n, cc_hand;
+	u32 *cc_hash;		/* open addressing, value = slot + 1, 0 = empty */
+	u32 cc_n, cc_fixed, cc_hmask, cc_hand, cc_used;
+	unsigned long cc_grow_after;
 
 	/* Memgraph compact compressed byte arena for live log-resident inline sectors */
 	u32 *ic_ppa;		/* FTL_IC_SLOTS, FTL_PPA_NONE = empty */
@@ -852,6 +856,11 @@ void ftl_ic_reset(struct ftl *ftl);
 void ftl_cc_invalidate_page(struct ftl *ftl, u32 page);
 void ftl_cc_invalidate_blk(struct ftl *ftl, u32 blk);
 void ftl_cc_reset(struct ftl *ftl);
+const u8 *ftl_cc_lookup_pin(struct ftl *ftl, u32 page, u32 *slot_out);
+void ftl_cc_unpin(struct ftl *ftl, u32 slot);
+void ftl_cc_insert(struct ftl *ftl, u32 page, const u8 *pg);
+unsigned long ftl_cc_count_reclaimable(const struct ftl *ftl);
+unsigned long ftl_cc_shrink(struct ftl *ftl, unsigned long nr_to_scan);
 int ftl_encode_sector_cascade(u32 sec, bool cascade, const u8 *src, u8 *dst,
 			      u32 dst_cap, void *lz4_work, u32 *out_len,
 			      u8 *out_codec);

@@ -19,6 +19,9 @@
 #include <linux/types.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/vmstat.h>
+#include <linux/sizes.h>
+#include <linux/jiffies.h>
 #include <linux/string.h>
 #include <linux/errno.h>
 #include <linux/mutex.h>

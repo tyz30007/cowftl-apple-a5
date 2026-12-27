@@ -1117,16 +1117,38 @@ struct ftl *ftl_create(const struct ftl_geo *geo, const struct ftl_nand_ops *ops
 		ftl_ic_reset(ftl);
 	}
 	if (ftl->par.cdata_cache) {
-		ftl->cc = ftl_vzalloc(sizeof(*ftl->cc) * FTL_CC_SLOTS);
-		if (!ftl->cc)
+		u32 cc_n = ftl->par.cdata_cache_pages ?
+			   ftl->par.cdata_cache_pages : FTL_CC_SLOTS;
+		u32 hsz = 16;
+
+		if (cc_n < FTL_CC_SLOTS)
+			cc_n = FTL_CC_SLOTS;
+		if (cc_n > 1024U)
+			cc_n = 1024U;
+		while (hsz < cc_n * 2U)
+			hsz <<= 1;
+		ftl->cc = ftl_vzalloc(sizeof(*ftl->cc) * cc_n);
+		ftl->cc_hash = ftl_vzalloc(sizeof(u32) * hsz);
+		if (!ftl->cc || !ftl->cc_hash)
 			goto err;
-		ftl->cc_n = FTL_CC_SLOTS;
-		for (i = 0; i < ftl->cc_n; i++) {
-			ftl->cc[i].data = ftl_dma_alloc(geo->page_size);
+		ftl->cc_n = cc_n;
+		ftl->cc_hmask = hsz - 1U;
+#ifdef __KERNEL__
+		if (geo->page_size >= PAGE_SIZE && is_power_of_2(geo->page_size))
+			ftl->cc_fixed = min_t(u32, FTL_CC_SLOTS, cc_n);
+		else
+			ftl->cc_fixed = cc_n;
+#else
+		ftl->cc_fixed = cc_n;
+#endif
+		for (i = 0; i < ftl->cc_n; i++)
+			ftl->cc[i].page = FTL_PPA_NONE;
+		for (i = 0; i < ftl->cc_fixed; i++) {
+			ftl->cc[i].data = ftl_vzalloc(geo->page_size);
 			if (!ftl->cc[i].data)
 				goto err;
-			ftl->cc[i].page = FTL_PPA_NONE;
 		}
+		ftl->cc_used = ftl->cc_fixed;
 	}
 	for (i = 0; i < FTL_NR_STREAMS; i++) {
 		u32 cap = 1;
@@ -1254,8 +1276,28 @@ void ftl_destroy(struct ftl *ftl)
 		ftl_vfree(ftl->st[i].p2l);
 	}
 	if (ftl->cc) {
-		for (i = 0; i < ftl->cc_n; i++)
-			ftl_dma_free(ftl->cc[i].data);
+#ifdef __KERNEL__
+		unsigned int cc_order = (ftl->geo.page_size >= PAGE_SIZE) ?
+					get_order(ftl->geo.page_size) : 0;
+#endif
+		for (i = 0; i < ftl->cc_n; i++) {
+			if (!ftl->cc[i].data)
+				continue;
+#ifdef __KERNEL__
+			if (ftl->cc[i].dyn) {
+				mod_node_page_state(
+					page_pgdat(virt_to_page(ftl->cc[i].data)),
+					NR_KERNEL_MISC_RECLAIMABLE,
+					-(1L << cc_order));
+				free_pages((unsigned long)ftl->cc[i].data, cc_order);
+			} else {
+				ftl_vfree(ftl->cc[i].data);
+			}
+#else
+			ftl_vfree(ftl->cc[i].data);
+#endif
+		}
+		ftl_vfree(ftl->cc_hash);
 		ftl_vfree(ftl->cc);
 	}
 	ftl_vfree(ftl->heat);

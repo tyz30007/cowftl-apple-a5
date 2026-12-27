@@ -283,8 +283,9 @@ def attach_and_verify(n, model):
 def power_cycle():      # VM only
     on(f'umount -l {ROOT or W + "/mnt"}; for i in 1 2 3 4 5 6 7 8; do rmmod cowftl && break; sleep .5; done; echo 1 > {SIM}power_on')
     if ROOT:            # what stage 1 does
+        mnt_opts = os.environ.get('MNT_OPTS', 'noatime,discard')
         r = on(f'dmesg >> {W}/dmesg-before; dmesg -C; insmod $KO mtd=apple-nand-raw $KOPTS && n=0 && while [ ! -b /dev/cowftl0 ] && [ $n -lt 100 ]; do sleep .1; n=$((n + 1)); done; '
-               f'mount -o noatime,discard /dev/cowftl0 {ROOT} && echo $(($(cat {ROOT}/var/lib/p105-boots) + 1)) > {ROOT}/var/lib/p105-boots && '
+               f'mount -o {mnt_opts} /dev/cowftl0 {ROOT} && echo $(($(cat {ROOT}/var/lib/p105-boots) + 1)) > {ROOT}/var/lib/p105-boots && '
                f'echo $(($(cat {W}/vmboot) + 1)) > {W}/vmboot')
         if r.returncode:
             note('FAIL the main system does not start: ' + r.stderr.strip())

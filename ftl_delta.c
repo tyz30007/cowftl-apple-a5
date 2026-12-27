@@ -401,8 +401,13 @@ static int log_switch(struct ftl *ftl)
 	if (l->nblocks >= ARRAY_SIZE(l->blocks) - 1)
 		return -ENOSPC;	/* caller commits first */
 	if (l->next_blk == FTL_BLK_NONE) {
-		ret = ftl_blk_alloc(ftl, FTL_BS_LOG, FTL_BK_NONE, true,
-				    &l->next_blk);
+		if (ftl->par.dualbus && l->cur_blk != FTL_BLK_NONE)
+			ret = ftl_blk_alloc_bus(ftl, FTL_BS_LOG, FTL_BK_NONE,
+						true, (int)((l->cur_blk & 1U) ^ 1U),
+						&l->next_blk);
+		else
+			ret = ftl_blk_alloc(ftl, FTL_BS_LOG, FTL_BK_NONE, true,
+					    &l->next_blk);
 		if (ret)
 			return ret;
 	}
@@ -410,6 +415,10 @@ static int log_switch(struct ftl *ftl)
 	l->next_page = 0;
 	log_list_add(l, l->cur_blk);
 	l->next_blk = FTL_BLK_NONE;
+	if (ftl->par.dualbus)
+		return ftl_blk_alloc_bus(ftl, FTL_BS_LOG, FTL_BK_NONE, true,
+					 (int)((l->cur_blk & 1U) ^ 1U),
+					 &l->next_blk);
 	return ftl_blk_alloc(ftl, FTL_BS_LOG, FTL_BK_NONE, true, &l->next_blk);
 }
 
@@ -628,6 +637,10 @@ int ftl_log_open_fresh(struct ftl *ftl)
 		return ret;
 	log_list_add(l, l->cur_blk);
 	l->next_page = 0;
+	if (ftl->par.dualbus)
+		return ftl_blk_alloc_bus(ftl, FTL_BS_LOG, FTL_BK_NONE, true,
+					 (int)((l->cur_blk & 1U) ^ 1U),
+					 &l->next_blk);
 	return ftl_blk_alloc(ftl, FTL_BS_LOG, FTL_BK_NONE, true, &l->next_blk);
 }
 

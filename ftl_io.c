@@ -290,33 +290,14 @@ void ftl_ic_invalidate(struct ftl *ftl, u32 ppa)
 	}
 }
 
-static void ic_insert(struct ftl *ftl, u32 ppa, const void *src)
+static void ic_insert_blob(struct ftl *ftl, u32 ppa, const u8 *blob,
+			   u32 clen, u8 codec)
 {
 	u32 sec = ftl->geo.sec_size;
-	u32 h, idx, clen = sec;
-	u8 codec = FTL_CODEC_RAW;
-	const u8 *blob = src;
+	u32 h, idx;
 
-	if (!ftl->ic_ppa || !ftl->ic_nfree)
+	if (!ftl->ic_ppa || !ftl->ic_nfree || !clen || clen > sec)
 		return;
-	/* FalkorDB adaptive threshold: always run ultra-fast CONST/ZTRIM (~2 us),
-	 * only invoke full LZ4 inside ic_insert() once the arena passes 50% fill. */
-	if ((ftl->par.cascade_codec || ftl->lz4_work) && ftl->comp_tmp) {
-		u32 max_c = sec - (sec >> 3);
-		void *use_lz4 = (ftl->ic_arena_pos >= (ftl->ic_arena_size >> 1)) ?
-				ftl->lz4_work : NULL;
-
-		if (ftl_encode_sector_cascade(sec, ftl->par.cascade_codec, src,
-					      ftl->comp_tmp, max_c,
-					      use_lz4, &clen,
-					      &codec) == 0) {
-			blob = ftl->comp_tmp;
-		} else {
-			clen = sec;
-			codec = FTL_CODEC_RAW;
-			blob = src;
-		}
-	}
 	if (ftl->ic_arena_pos + clen > ftl->ic_arena_size)
 		return;
 
@@ -343,6 +324,36 @@ static void ic_insert(struct ftl *ftl, u32 ppa, const void *src)
 	ftl->ic_arena_pos += clen;
 	if (clen < sec)
 		ftl->stats.ic_arena_saved += sec - clen;
+}
+
+static void ic_insert(struct ftl *ftl, u32 ppa, const void *src)
+{
+	u32 sec = ftl->geo.sec_size;
+	u32 clen = sec;
+	u8 codec = FTL_CODEC_RAW;
+	const u8 *blob = src;
+
+	if (!ftl->ic_ppa || !ftl->ic_nfree)
+		return;
+	/* FalkorDB adaptive threshold: always run ultra-fast CONST/ZTRIM (~2 us),
+	 * only invoke full LZ4 inside ic_insert() once the arena passes 50% fill. */
+	if ((ftl->par.cascade_codec || ftl->lz4_work) && ftl->comp_tmp) {
+		u32 max_c = sec - (sec >> 3);
+		void *use_lz4 = (ftl->ic_arena_pos >= (ftl->ic_arena_size >> 1)) ?
+				ftl->lz4_work : NULL;
+
+		if (ftl_encode_sector_cascade(sec, ftl->par.cascade_codec, src,
+					      ftl->comp_tmp, max_c,
+					      use_lz4, &clen,
+					      &codec) == 0) {
+			blob = ftl->comp_tmp;
+		} else {
+			clen = sec;
+			codec = FTL_CODEC_RAW;
+			blob = src;
+		}
+	}
+	ic_insert_blob(ftl, ppa, blob, clen, codec);
 }
 
 static int ic_find_ro(const struct ftl *ftl, u32 ppa)
@@ -412,12 +423,77 @@ bool ftl_need_commit(const struct ftl *ftl)
 
 /* ---- 8-slot Clock scan-resistant compressed-page cache (128 KiB) --------- */
 
+/* ---- Hash-indexed Clock scan-resistant page cache ------------------------ */
+
+static inline u32 cc_hslot(const struct ftl *ftl, u32 page)
+{
+	return ((page * 0x9e3779b1U) >> 16) & ftl->cc_hmask;
+}
+
+static void cc_hash_del(struct ftl *ftl, u32 page)
+{
+	u32 h, cur, next, mask = ftl->cc_hmask;
+
+	if (!ftl->cc_hash || page == FTL_PPA_NONE)
+		return;
+	h = cc_hslot(ftl, page);
+	while (ftl->cc_hash[h]) {
+		u32 idx = ftl->cc_hash[h] - 1;
+
+		if (ftl->cc[idx].page == page) {
+			cur = h;
+			next = (cur + 1) & mask;
+			while (ftl->cc_hash[next]) {
+				u32 nidx = ftl->cc_hash[next] - 1;
+				u32 ideal = cc_hslot(ftl, ftl->cc[nidx].page);
+
+				if (((cur - ideal) & mask) < ((next - ideal) & mask)) {
+					ftl->cc_hash[cur] = ftl->cc_hash[next];
+					cur = next;
+				}
+				next = (next + 1) & mask;
+			}
+			ftl->cc_hash[cur] = 0;
+			return;
+		}
+		h = (h + 1) & mask;
+	}
+}
+
+static void cc_hash_ins(struct ftl *ftl, u32 page, u32 idx)
+{
+	u32 h = cc_hslot(ftl, page);
+
+	while (ftl->cc_hash[h])
+		h = (h + 1) & ftl->cc_hmask;
+	ftl->cc_hash[h] = idx + 1;
+}
+
+static int cc_find_slot(const struct ftl *ftl, u32 page)
+{
+	u32 h;
+
+	if (!ftl->cc || !ftl->cc_hash || page == FTL_PPA_NONE)
+		return -1;
+	h = cc_hslot(ftl, page);
+	while (ftl->cc_hash[h]) {
+		u32 idx = ftl->cc_hash[h] - 1;
+
+		if (ftl->cc[idx].page == page)
+			return (int)idx;
+		h = (h + 1) & ftl->cc_hmask;
+	}
+	return -1;
+}
+
 void ftl_cc_reset(struct ftl *ftl)
 {
 	u32 i;
 
 	if (!ftl->cc)
 		return;
+	if (ftl->cc_hash)
+		memset(ftl->cc_hash, 0, sizeof(u32) * (ftl->cc_hmask + 1));
 	for (i = 0; i < ftl->cc_n; i++) {
 		ftl->cc[i].page = FTL_PPA_NONE;
 		ftl->cc[i].ref = 0;
@@ -427,17 +503,13 @@ void ftl_cc_reset(struct ftl *ftl)
 
 void ftl_cc_invalidate_page(struct ftl *ftl, u32 page)
 {
-	u32 i;
+	int idx = cc_find_slot(ftl, page);
 
-	if (!ftl->cc)
+	if (idx < 0)
 		return;
-	for (i = 0; i < ftl->cc_n; i++) {
-		if (ftl->cc[i].page == page) {
-			ftl->cc[i].page = FTL_PPA_NONE;
-			ftl->cc[i].ref = 0;
-			return;
-		}
-	}
+	cc_hash_del(ftl, page);
+	ftl->cc[idx].page = FTL_PPA_NONE;
+	ftl->cc[idx].ref = 0;
 }
 
 void ftl_cc_invalidate_blk(struct ftl *ftl, u32 blk)
@@ -449,6 +521,7 @@ void ftl_cc_invalidate_blk(struct ftl *ftl, u32 blk)
 	for (i = 0; i < ftl->cc_n; i++) {
 		if (ftl->cc[i].page != FTL_PPA_NONE &&
 		    ftl->cc[i].page / ppb == blk) {
+			cc_hash_del(ftl, ftl->cc[i].page);
 			ftl->cc[i].page = FTL_PPA_NONE;
 			ftl->cc[i].ref = 0;
 		}
@@ -457,31 +530,172 @@ void ftl_cc_invalidate_blk(struct ftl *ftl, u32 blk)
 
 static const u8 *cc_lookup_ro(const struct ftl *ftl, u32 page)
 {
-	u32 i;
+	int idx = cc_find_slot(ftl, page);
 
-	if (!ftl->cc)
+	if (idx < 0 || !ftl->cc[idx].data)
 		return NULL;
-	for (i = 0; i < ftl->cc_n; i++) {
-		if (ftl->cc[i].page == page)
-			return ftl->cc[i].data;
-	}
-	return NULL;
+	return ftl->cc[idx].data;
 }
 
 static const u8 *cc_lookup(struct ftl *ftl, u32 page)
 {
-	u32 i;
+	int idx = cc_find_slot(ftl, page);
 
-	if (!ftl->cc)
+	if (idx < 0 || !ftl->cc[idx].data)
 		return NULL;
-	for (i = 0; i < ftl->cc_n; i++) {
-		if (ftl->cc[i].page == page) {
-			ftl->cc[i].ref = 1;
-			ftl->stats.cc_hit++;
-			return ftl->cc[i].data;
+	if (ftl->cc[idx].ref < 2)
+		ftl->cc[idx].ref = 1;
+	ftl->stats.cc_hit++;
+	return ftl->cc[idx].data;
+}
+
+const u8 *ftl_cc_lookup_pin(struct ftl *ftl, u32 page, u32 *slot_out)
+{
+	int idx = cc_find_slot(ftl, page);
+
+	if (idx < 0 || !ftl->cc[idx].data)
+		return NULL;
+	ftl->cc[idx].ref = 2;
+	ftl->stats.cc_hit++;
+	if (slot_out)
+		*slot_out = (u32)idx;
+	return ftl->cc[idx].data;
+}
+
+void ftl_cc_unpin(struct ftl *ftl, u32 slot)
+{
+	if (ftl->cc && slot < ftl->cc_n && ftl->cc[slot].ref == 2)
+		ftl->cc[slot].ref = 1;
+}
+
+static int cc_try_grow(struct ftl *ftl)
+{
+#ifdef __KERNEL__
+	u32 i;
+	unsigned int order;
+	u8 *p;
+
+	if (ftl->cc_used >= ftl->cc_n || ftl->cc_fixed >= ftl->cc_n)
+		return -1;
+	if (time_before(jiffies, ftl->cc_grow_after))
+		return -1;
+	if (global_zone_page_state(NR_FREE_PAGES) < (SZ_32M >> PAGE_SHIFT))
+		return -1;
+	order = get_order(ftl->geo.page_size);
+	for (i = ftl->cc_fixed; i < ftl->cc_n; i++) {
+		if (ftl->cc[i].data)
+			continue;
+		p = (u8 *)__get_free_pages(__GFP_RECLAIMABLE | __GFP_NOMEMALLOC |
+					   __GFP_NOWARN, order);
+		if (!p) {
+			ftl->cc_grow_after = jiffies + 10 * HZ;
+			return -1;
+		}
+		mod_node_page_state(page_pgdat(virt_to_page(p)),
+				    NR_KERNEL_MISC_RECLAIMABLE, 1L << order);
+		ftl->cc[i].data = p;
+		ftl->cc[i].dyn = 1;
+		ftl->cc[i].page = FTL_PPA_NONE;
+		ftl->cc[i].ref = 0;
+		ftl->cc_used++;
+		return (int)i;
+	}
+#endif
+	return -1;
+}
+
+void ftl_cc_insert(struct ftl *ftl, u32 page, const u8 *pg)
+{
+	int existing, victim = -1;
+	u32 tries;
+
+	if (!ftl->cc || !ftl->cc_n || page == FTL_PPA_NONE)
+		return;
+	existing = cc_find_slot(ftl, page);
+	if (existing >= 0) {
+		if (ftl->cc[existing].data) {
+			memcpy(ftl->cc[existing].data, pg, ftl->geo.page_size);
+			if (ftl->cc[existing].ref < 2)
+				ftl->cc[existing].ref = 1;
+		}
+		return;
+	}
+	/* Prefer an already-allocated empty slot or grow a dynamic slot */
+	for (tries = 0; tries < ftl->cc_n; tries++) {
+		u32 idx = (ftl->cc_hand + tries) % ftl->cc_n;
+
+		if (ftl->cc[idx].data && ftl->cc[idx].page == FTL_PPA_NONE) {
+			victim = (int)idx;
+			ftl->cc_hand = (idx + 1) % ftl->cc_n;
+			break;
 		}
 	}
-	return NULL;
+	if (victim < 0)
+		victim = cc_try_grow(ftl);
+	if (victim < 0) {
+		for (tries = 0; tries < 2 * ftl->cc_n + 2; tries++) {
+			u32 idx = ftl->cc_hand;
+
+			ftl->cc_hand = (idx + 1) % ftl->cc_n;
+			if (!ftl->cc[idx].data || ftl->cc[idx].ref == 2)
+				continue;
+			if (!ftl->cc[idx].ref) {
+				victim = (int)idx;
+				break;
+			}
+			ftl->cc[idx].ref = 0;
+		}
+	}
+	if (victim < 0)
+		return;
+	if (ftl->cc[victim].page != FTL_PPA_NONE)
+		cc_hash_del(ftl, ftl->cc[victim].page);
+	memcpy(ftl->cc[victim].data, pg, ftl->geo.page_size);
+	ftl->cc[victim].page = page;
+	ftl->cc[victim].ref = 1;
+	cc_hash_ins(ftl, page, (u32)victim);
+}
+
+unsigned long ftl_cc_count_reclaimable(const struct ftl *ftl)
+{
+	if (!ftl || !ftl->cc || ftl->cc_used <= ftl->cc_fixed)
+		return 0;
+	return ftl->cc_used - ftl->cc_fixed;
+}
+
+unsigned long ftl_cc_shrink(struct ftl *ftl, unsigned long nr_to_scan)
+{
+	unsigned long freed = 0;
+#ifdef __KERNEL__
+	u32 i;
+	unsigned int order;
+
+	if (!ftl || !ftl->cc || ftl->cc_used <= ftl->cc_fixed)
+		return 0;
+	order = get_order(ftl->geo.page_size);
+	for (i = ftl->cc_fixed; i < ftl->cc_n && freed < nr_to_scan; i++) {
+		if (!ftl->cc[i].data || !ftl->cc[i].dyn || ftl->cc[i].ref == 2)
+			continue;
+		if (ftl->cc[i].page != FTL_PPA_NONE) {
+			cc_hash_del(ftl, ftl->cc[i].page);
+			ftl->cc[i].page = FTL_PPA_NONE;
+		}
+		mod_node_page_state(page_pgdat(virt_to_page(ftl->cc[i].data)),
+				    NR_KERNEL_MISC_RECLAIMABLE, -(1L << order));
+		free_pages((unsigned long)ftl->cc[i].data, order);
+		ftl->cc[i].data = NULL;
+		ftl->cc[i].dyn = 0;
+		ftl->cc[i].ref = 0;
+		ftl->cc_used--;
+		freed++;
+	}
+	if (freed)
+		ftl->cc_grow_after = jiffies + 10 * HZ;
+#else
+	(void)ftl;
+	(void)nr_to_scan;
+#endif
+	return freed;
 }
 
 /* ---- DuckDB cascading codecs + CDATA / inline-log decoders --------------- */
@@ -1594,14 +1808,12 @@ static int read_data_page_cached(struct ftl *ftl, u32 page)
 }
 
 /*
- * Scan-resistant 8-slot Clock lookup/fill for single-page compressed reads.
- * Multi-page sequential batch reads bypass this cache so scans never evict
- * hot code/library compressed pages.
+ * Scan-resistant Clock lookup/fill for single-page reads.
+ * Always reads through DMA-aligned ftl->pg_b and copies into cc.
  */
 static int cc_read_page(struct ftl *ftl, u32 page, const u8 **out_pg)
 {
 	const u8 *hit;
-	u32 victim;
 	int ret;
 
 	if (ftl->cc && ftl->cc_n) {
@@ -1610,28 +1822,12 @@ static int cc_read_page(struct ftl *ftl, u32 page, const u8 **out_pg)
 			*out_pg = hit;
 			return 0;
 		}
-		if (ftl->pg_b_page == page) {
-			*out_pg = ftl->pg_b;
-			return 0;
-		}
-		for (;;) {
-			victim = ftl->cc_hand;
-			ftl->cc_hand = (victim + 1) % ftl->cc_n;
-			if (!ftl->cc[victim].ref)
-				break;
-			ftl->cc[victim].ref = 0;
-		}
-		ret = ftl_nand_read(ftl, page, 0, ftl->cc[victim].data,
-				    ftl->geo.page_size);
-		if (ret < 0) {
-			ftl->cc[victim].page = FTL_PPA_NONE;
-			ftl->cc[victim].ref = 0;
-			return -EIO;
-		}
-		ftl->cc[victim].page = page;
-		ftl->cc[victim].ref = 1;
+		ret = read_data_page_cached(ftl, page);
+		if (ret < 0)
+			return ret;
+		ftl_cc_insert(ftl, page, ftl->pg_b);
 		ftl->stats.cc_miss++;
-		*out_pg = ftl->cc[victim].data;
+		*out_pg = ftl->pg_b;
 		return 0;
 	}
 	ret = read_data_page_cached(ftl, page);
@@ -2657,6 +2853,187 @@ raw_inline:
 	return FI_DONE;
 }
 
+/*
+ * Unified compressed-inline WAL flush: folds already-compressed live blobs
+ * from FTL_CST_USER (pg[0]) together with any unlogged raw sectors from
+ * FTL_ST_USER into ONE single 16 KiB FTL_LOG_COMP_INLINE WAL page.
+ * Cuts small compressible fsyncs from 2-3 NAND programs down to 1!
+ */
+static int flush_inline_comp_unified(struct ftl *ftl)
+{
+	struct ftl_cstream *cs = &ftl->cst[FTL_CST_USER];
+	struct ftl_cpage *cp = &cs->pg[0];
+	struct ftl_stream *s = &ftl->st[FTL_ST_USER];
+	struct ftl_log *l = &ftl->log;
+	const struct ftl_geo *g = &ftl->geo;
+	u32 sec = g->sec_size;
+	u32 k_cst = 0, k_raw = 0, k, i, idx = 0, page, raw_used = 0;
+	u32 need_ent, tbl_off, pay_off, cur_off;
+	u16 offs[FTL_COMP_MAX_SLOTS], lens[FTL_COMP_MAX_SLOTS];
+	bool committed;
+	int ret;
+
+	if (!ftl->par.comp_inline || ftl->par.no_inline || !ftl->lz4_work ||
+	    g->spp < 2 || ftl_need_commit(ftl) || !ftl->cmax_slots ||
+	    !cs->nslots || cs->cur_pg != 0)
+		return FI_REGULAR;
+
+	for (i = 0; i < cp->nslots; i++)
+		if (cp->lba[i] != FTL_LBA_NONE)
+			k_cst++;
+	for (i = 0; i < s->nslots; i++)
+		if (!s->slot[i].logged)
+			k_raw++;
+	k = k_cst + k_raw;
+	if (!k_cst || k > FTL_COMP_MAX_SLOTS)
+		return FI_REGULAR;
+
+	need_ent = l->nent + (l->need_ckpt_ref && !l->nent) + k + 1;
+	tbl_off = FTL_HDR_SIZE + need_ent * FTL_LOG_ENT_SIZE;
+	pay_off = tbl_off + k * 4;
+	if (pay_off >= g->page_size)
+		return FI_REGULAR;
+	cur_off = pay_off;
+
+	/* 1. Copy already-compressed blobs from FTL_CST_USER (zero recompression) */
+	for (i = 0; i < cp->nslots; i++) {
+		u32 clen;
+		u8 codec;
+
+		if (cp->lba[i] == FTL_LBA_NONE)
+			continue;
+		if (!ftl_codec_entry_ok(cp->sl_len[i], sec, &clen, &codec) ||
+		    cur_off + clen > g->page_size) {
+			memset(l->buf + tbl_off, 0, g->page_size - tbl_off);
+			return FI_REGULAR;
+		}
+		memcpy(l->buf + cur_off, cs->buf + cp->sl_off[i], clen);
+		offs[idx] = (u16)cur_off;
+		lens[idx] = cp->sl_len[i];
+		cur_off += clen;
+		idx++;
+	}
+
+	/* 2. Compress any unlogged FTL_ST_USER sectors into remaining space */
+	for (i = 0; i < s->nslots; i++) {
+		u32 avail, clen = 0;
+		u8 codec = FTL_CODEC_LZ4;
+		const u8 *src_sec = s->buf + (size_t)i * sec;
+
+		if (s->slot[i].logged)
+			continue;
+		if (cur_off >= g->page_size) {
+			memset(l->buf + tbl_off, 0, g->page_size - tbl_off);
+			return FI_REGULAR;
+		}
+		avail = g->page_size - cur_off;
+		if (ftl_encode_sector_cascade(sec, ftl->par.cascade_codec,
+					      src_sec, l->buf + cur_off,
+					      min_t(u32, avail, sec - 1),
+					      ftl->lz4_work, &clen,
+					      &codec) == 0) {
+			offs[idx] = (u16)cur_off;
+			lens[idx] = ftl_pack_clen(clen, codec);
+			cur_off += clen;
+			idx++;
+		} else if (ftl->par.cascade_codec && avail >= sec &&
+			   raw_used + 1 < g->spp) {
+			memcpy(l->buf + cur_off, src_sec, sec);
+			offs[idx] = (u16)cur_off;
+			lens[idx] = ftl_pack_clen(sec, FTL_CODEC_RAW);
+			cur_off += sec;
+			raw_used++;
+			idx++;
+		} else {
+			memset(l->buf + tbl_off, 0, g->page_size - tbl_off);
+			return FI_REGULAR;
+		}
+	}
+
+	ret = ftl_log_reserve_page(ftl, &page);
+	if (ret == -ENOSPC) {
+		memset(l->buf + tbl_off, 0, g->page_size - tbl_off);
+		return FI_REGULAR;
+	}
+	if (ret) {
+		memset(l->buf + tbl_off, 0, g->page_size - tbl_off);
+		return ret;
+	}
+
+	for (i = 0; i < k; i++) {
+		put_unaligned_le16(offs[i], l->buf + tbl_off + i * 4);
+		put_unaligned_le16(lens[i], l->buf + tbl_off + i * 4 + 2);
+		if (i >= k_cst)
+			ftl_stat_codec(ftl, ftl_unpack_codec(lens[i]));
+	}
+	idx = 0;
+	for (i = 0; i < cp->nslots; i++) {
+		if (cp->lba[i] == FTL_LBA_NONE)
+			continue;
+		ret = ftl_map_update(ftl, cp->lba[i],
+				     ftl_comp_ppa(page, idx), FTL_D_PUT, true);
+		if (ret) {
+			ftl_set_ro(ftl, ret, "unified comp inline mapping update");
+			return ret;
+		}
+		idx++;
+	}
+	for (i = 0; i < s->nslots; i++) {
+		if (s->slot[i].logged)
+			continue;
+		ret = ftl_map_update(ftl, s->slot[i].lba,
+				     ftl_comp_ppa(page, idx), FTL_D_PUT, true);
+		if (ret) {
+			ftl_set_ro(ftl, ret, "unified comp inline mapping update");
+			return ret;
+		}
+		idx++;
+	}
+	ret = ftl_log_append(ftl, FTL_D_BARRIER, 0, 0, ++ftl->epoch);
+	if (ret)
+		return ret;
+	l->ninline = k;
+	l->comp_inline = true;
+	ret = ftl_log_sync(ftl);
+	if (ret)
+		return ret;
+
+	/* If ftl_log_sync() hit a program failure and committed, md.n is now 0
+	 * and ftl_evacuate_log_data() already moved all live sectors out. */
+	committed = (ftl->md.n == 0);
+	if (!committed && ftl->par.inline_defer) {
+		idx = 0;
+		for (i = 0; i < cp->nslots; i++) {
+			u32 clen;
+			u8 codec;
+
+			if (cp->lba[i] == FTL_LBA_NONE)
+				continue;
+			if (ftl_codec_entry_ok(cp->sl_len[i], sec, &clen, &codec))
+				ic_insert_blob(ftl, ftl_comp_ppa(page, idx),
+					       cs->buf + cp->sl_off[i], clen, codec);
+			idx++;
+		}
+		if (s->nslots) {
+			for (i = 0; i < s->nslots; i++) {
+				if (s->slot[i].logged)
+					continue;
+				ic_insert(ftl, ftl_comp_ppa(page, idx),
+					  s->buf + (size_t)i * sec);
+				idx++;
+			}
+			s->nslots = 0;
+			s->min_lba = U32_MAX;
+			s->max_lba = 0;
+		}
+	} else if (!committed) {
+		for (i = 0; i < s->nslots; i++)
+			s->slot[i].logged = true;
+	}
+	cstream_reset_staged(cs);
+	return FI_DONE;
+}
+
 /* REQ_PREFLUSH / FUA: everything written so far becomes durable. */
 int ftl_flush(struct ftl *ftl)
 {
@@ -2681,6 +3058,13 @@ int ftl_flush(struct ftl *ftl)
 			if (ret)
 				return ret;
 		}
+	}
+	if (ftl->cmax_slots && ftl->cst[FTL_CST_USER].nslots) {
+		ret = flush_inline_comp_unified(ftl);
+		if (ret < 0)
+			return ret;
+		if (ret == FI_DONE)
+			return 0;
 	}
 	if (ftl->cmax_slots && ftl->cst[FTL_CST_USER].nslots) {
 		struct ftl_cstream *cs = &ftl->cst[FTL_CST_USER];
@@ -2925,6 +3309,35 @@ int ftl_evacuate_log_data(struct ftl *ftl)
 			ret = evac_write_pages(ftl);
 			if (ret)
 				return ret;
+		}
+		if (ftl->cmax_slots && ftl->cst[FTL_CST_USER].nslots) {
+			struct ftl_cstream *cs = &ftl->cst[FTL_CST_USER];
+			u32 cp_i, sl_i;
+
+			if (cstream_find(cs, e->lba, &cp_i, &sl_i)) {
+				struct ftl_cpage *cp = &cs->pg[cp_i];
+				const u8 *pbuf = cs->buf + (size_t)cp_i * g->page_size;
+				u32 clen;
+				u8 codec;
+
+				if (ftl_codec_entry_ok(cp->sl_len[sl_i], g->sec_size,
+						       &clen, &codec) &&
+				    ftl_decode_sector_codec(g->sec_size,
+							    pbuf + cp->sl_off[sl_i],
+							    clen, codec,
+							    s->buf + (size_t)s->nslots * g->sec_size) == 0) {
+					j = s->nslots++;
+					s->slot[j].lba = e->lba;
+					s->slot[j].old_ppa = FTL_PPA_NONE;
+					s->slot[j].logged = false;
+					if (e->lba < s->min_lba)
+						s->min_lba = e->lba;
+					if (e->lba > s->max_lba)
+						s->max_lba = e->lba;
+					cp->lba[sl_i] = FTL_LBA_NONE;
+					continue;
+				}
+			}
 		}
 		if (ic_read(ftl, e->ppa, s->buf + (size_t)s->nslots * g->sec_size)) {
 			j = s->nslots++;

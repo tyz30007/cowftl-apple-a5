@@ -1036,11 +1036,14 @@ int ftl_btree_flush(struct ftl *ftl, const struct ftl_delta *d, u32 m, u64 seq)
 /*
  * Visit every node (fn(level, node_ppa, FTL_LBA_NONE, FTL_PPA_NONE)) and
  * every mapped sector (fn(0, node_ppa, lba, ppa), extents expanded) with an
- * explicit stack.
+ * explicit stack. When reading level-0 leaves under a level-1 parent, batch
+ * uncached leaves through ftl_nand_read_pages_vec() so dual-bus NAND reads
+ * run concurrently during mount and count checks.
  */
 int ftl_btree_walk(struct ftl *ftl, ftl_walk_fn fn, void *arg)
 {
 	u32 node[FTL_MAX_TREE_DEPTH], idx[FTL_MAX_TREE_DEPTH];
+	u32 b_start = 0, b_cnt = 0;
 	u32 top, l, i;
 	int ret;
 
@@ -1091,6 +1094,8 @@ int ftl_btree_walk(struct ftl *ftl, ftl_walk_fn fn, void *arg)
 			continue;
 		}
 		if (idx[l] >= node_nkeys(ftl->walk_pg[l])) {
+			if (l == 1)
+				b_cnt = 0;
 			if (++l > top)
 				return 0;
 			continue;
@@ -1098,7 +1103,79 @@ int ftl_btree_walk(struct ftl *ftl, ftl_walk_fn fn, void *arg)
 		node[l - 1] = node_val(ftl->walk_pg[l], idx[l]++);
 		l--;
 load:
-		{
+		if (l == 0 && top >= 1 && ftl->rbuf && ftl->rbuf_pages >= 2 &&
+		    ftl->ops && ftl->ops->read_pages_vec) {
+			u32 cur_idx = idx[1] - 1;
+			const u8 *cpg = NULL;
+
+			for (i = 0; i < ftl->nc_n; i++) {
+				if (ftl->nc[i].ppa == node[0]) {
+					ftl->nc[i].stamp = ++ftl->nc_clock;
+					ftl->stats.nc_hit++;
+					cpg = ftl->nc[i].page;
+					break;
+				}
+			}
+			if (cpg) {
+				if (node_level(cpg) != 0) {
+					pr_err("walk: bad node %#x at level 0\n", node[0]);
+					return -EUCLEAN;
+				}
+				memcpy(ftl->walk_pg[0], cpg, ftl->geo.page_size);
+			} else {
+				if (!b_cnt || cur_idx < b_start ||
+				    cur_idx >= b_start + b_cnt) {
+					u32 pn = node_nkeys(ftl->walk_pg[1]);
+					u32 want = min_t(u32, ftl->rbuf_pages, pn - cur_idx);
+					u32 b_pgs[FTL_BATCH_PAGES];
+					u32 k;
+
+					b_cnt = 0;
+					if (want > FTL_BATCH_PAGES)
+						want = FTL_BATCH_PAGES;
+					if (want >= 2) {
+						for (k = 0; k < want; k++)
+							b_pgs[k] = ftl_ppa_page(ftl,
+								node_val(ftl->walk_pg[1], cur_idx + k));
+						if (ftl_nand_read_pages_vec(ftl, b_pgs, want,
+									    ftl->rbuf) >= 0) {
+							b_start = cur_idx;
+							b_cnt = want;
+						}
+					}
+				}
+				if (b_cnt && cur_idx >= b_start &&
+				    cur_idx < b_start + b_cnt) {
+					const u8 *bpg = ftl->rbuf +
+						(size_t)(cur_idx - b_start) * ftl->geo.page_size;
+
+					if (!node_page_ok(ftl, bpg) || node_level(bpg) != 0) {
+						/* Fall back to single-page read on bad page */
+						b_cnt = 0;
+						ret = nc_get(ftl, node[0], &cpg);
+						if (ret < 0)
+							return ret;
+						if (node_level(cpg) != 0) {
+							pr_err("walk: bad node %#x at level 0\n", node[0]);
+							return -EUCLEAN;
+						}
+						memcpy(ftl->walk_pg[0], cpg, ftl->geo.page_size);
+					} else {
+						ftl->stats.nc_miss++;
+						memcpy(ftl->walk_pg[0], bpg, ftl->geo.page_size);
+					}
+				} else {
+					ret = nc_get(ftl, node[0], &cpg);
+					if (ret < 0)
+						return ret;
+					if (node_level(cpg) != 0) {
+						pr_err("walk: bad node %#x at level 0\n", node[0]);
+						return -EUCLEAN;
+					}
+					memcpy(ftl->walk_pg[0], cpg, ftl->geo.page_size);
+				}
+			}
+		} else {
 			const u8 *cpg;
 
 			ret = nc_get(ftl, node[l], &cpg);
@@ -1110,6 +1187,8 @@ load:
 			}
 			memcpy(ftl->walk_pg[l], cpg, ftl->geo.page_size);
 		}
+		if (l == 1)
+			b_cnt = 0;
 		idx[l] = 0;
 		ret = fn(ftl, arg, l, node[l], FTL_LBA_NONE, FTL_PPA_NONE);
 		if (ret)

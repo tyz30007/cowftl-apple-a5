@@ -15,10 +15,10 @@ mount -t debugfs none /sys/kernel/debug
 exec > >(tee -a /out/guest.log) 2>&1
 finish() { dmesg | cat /tmp/cut/dmesg-before - > /out/dmesg.txt 2> /dev/null; echo "SUMMARY $*"; sync; sleep 1; echo o > /proc/sysrq-trigger; sleep 5; }
 for m in mtd lz4_compress lz4_decompress ext4; do modprobe $m 2> /dev/null; done
-export VM=1 KO="${COWFTL_KO:-$COWFTL_SRC/cowftl.ko}" SEED="${SEED:-6}" KOPTS ROOT=/tmp/sys HOOK=/tmp/hook
+export VM=1 KO="${COWFTL_KO:-$COWFTL_SRC/cowftl.ko}" SEED="${SEED:-6}" KOPTS ROOT=/tmp/sys HOOK=/tmp/hook MNT_OPTS="${MNT_OPTS:-noatime,discard}"
 insmod "$COWFTL_SRC/cowftl_simmtd.ko" name=apple-nand-raw page_size=16384 ppb=128 nblocks="${NB:-512}" seed="$SEED" || finish "pass=0 fail=1"
 insmod "$KO" mtd=apple-nand-raw format=apple-nand-raw && mkfs.ext4 -q -e remount-ro -m 1 /dev/cowftl0 || finish "pass=0 fail=1"
-mkdir -p $ROOT /tmp/cut; echo 1 > /tmp/cut/vmboot; mount -o noatime,discard /dev/cowftl0 $ROOT
+mkdir -p $ROOT /tmp/cut; echo 1 > /tmp/cut/vmboot; mount -o "$MNT_OPTS" /dev/cowftl0 $ROOT
 mkdir -p $ROOT/{usr,etc/cascadia,var/lib,var/log,root}; mkdir $ROOT/usr/include; cp -a /usr/include/{linux,asm,bits,*.h} $ROOT/usr/include/; cp -a /usr/share/zoneinfo $ROOT/usr/
 echo 1 > $ROOT/var/lib/p105-boots; echo old > $ROOT/etc/settings; sync
 printf '#!/bin/sh\necho "round $1, $2, $3"\n' > /tmp/hook; chmod 755 /tmp/hook
