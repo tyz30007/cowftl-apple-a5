@@ -7,9 +7,9 @@
 #                    cascadia-build container, run under qemu-arm
 #   make bench       write amplification / RAM / recovery numbers (not a test)
 #   make kmod        kernel modules for the running host kernel
-#   make kmod-arm    kernel modules for the iPad kernel tree (stage4/real-slim),
+#   make kmod-arm    kernel modules for the iPad kernel tree, ARMKDIR=DIR,
 #                    cross-built in the cascadia-build container. The tree is
-#                    mounted read-only; its Module.symvers predates the current
+#                    mounted read-only; its Module.symvers may predate the
 #                    zImage, so vmlinux.symvers (same build) is mounted over it.
 #   make vmtest      boot the host kernel in KVM and test the modules there
 #   make callgraph   ARM call graph from GCC: no recursion, worst-case stack
@@ -99,7 +99,15 @@ kmod:
 	cp -u $(KSRC) $(BUILD)/kmod-host/
 	$(MAKE) -C $(KDIR) M=$(CURDIR)/$(BUILD)/kmod-host W=1 modules
 
-kmod-arm:
+# A tree where only zImage was built lacks two things that a module needs.  They are made once; a tree that has them isn't touched
+ARMREADY := $(ARMKDIR)/scripts/module.lds $(ARMKDIR)/Module.symvers
+$(ARMKDIR)/scripts/module.lds:
+	docker run --rm --user $$(id -u):$$(id -g) -v $(ARMKDIR):/kernel $(IMAGE) \
+	  make -C /kernel ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- modules_prepare
+$(ARMKDIR)/Module.symvers:
+	cp $(ARMKDIR)/vmlinux.symvers $@
+
+kmod-arm: $(ARMREADY)
 	@mkdir -p $(BUILD)/kmod-arm
 	cp -u $(KSRC) $(BUILD)/kmod-arm/
 	docker run --rm --user $$(id -u):$$(id -g) \
@@ -123,7 +131,7 @@ mtd-utils:
 	  tar --zstd -xf $(MTDU_PKG) usr/bin
 
 # Compiler call graph of the ARM modules: no recursion, worst-case stack.
-callgraph:
+callgraph: $(ARMREADY)
 	@mkdir -p $(BUILD)/kmod-cg
 	cp -u $(KSRC) $(BUILD)/kmod-cg/
 	docker run --rm --user $$(id -u):$$(id -g) \
