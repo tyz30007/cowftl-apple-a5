@@ -46,7 +46,7 @@ Three things stand in the way of that mistake. They are a net, not a permission:
 
 **What the kernel needs:**
 
-- Project-Cascadia with patches 0001 to 0004, `CONFIG_EXT4_FS=y`, `CONFIG_LZ4_COMPRESS=y`, `CONFIG_LZ4_DECOMPRESS=y`, `CONFIG_MODULES=y`.
+- Project-Cascadia with all nine patches from here ([how](../README.md#3-the-kernel-and-cowftlko-for-the-ipad)). Its configuration has what cowftl needs: `CONFIG_EXT4_FS=y`, `CONFIG_LZ4_COMPRESS=y`, `CONFIG_LZ4_DECOMPRESS=y`, `CONFIG_MODULES=y`.
 - `cowftl.ko`, built against exactly that kernel, as `/lib/cowftl.ko` in the RAM disk.
 - `root=/dev/cowftl0` and `apple_ftl.mtd_raw=3584` on the command line. The set the backup loader starts, in the spare root's `/boot`, has the same split and `root=ubi0:rootfs`.
 

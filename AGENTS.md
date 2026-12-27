@@ -71,6 +71,7 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
 | `ftl_io.c` | Sector I/O: write streams, LZ4 packing and codec cascade, 4-page batch NAND I/O, parallel LZ4 decode |
 | `ftl_blk.c` | **bio-based** block device `/dev/cowftl0` (`.submit_bio`, not blk-mq: a `REQ_PREFLUSH \| REQ_FUA` write arrives whole and costs one FTL flush). One ordered worker does all FTL work under `ftl->lock`; it also does bio coalescing, module parameters and debugfs. `gather` reads the flash pages of all waiting requests in one batch and unpacks them on the other core. |
 | `ftl_sim.c` / `ftl_simmtd.c` | NAND simulator: userspace for host tests, and an MTD module for KVM power-loss runs |
+| `patches/base/*.patch` | What the public Project-Cascadia `78e4ea6` lacks; these go before 0001 to 0004. A build repair, the flash split, the `cowftl-boot` hook, no page reads while the split registers, and an AIC1 fix by another author: keep his name on it |
 | `patches/0001-*.patch` | `apple_mtd.c` + `apple_mtd.h`: `apple_mtd_read_batch()` / `apple_mtd_prog_batch()` exports |
 | `patches/0002-*.patch` | `irq-apple-aic1.c` (`wmb()` in EOI, `.irq_set_affinity`) + `i2c-s5l8940x.c` APB write flush |
 | `patches/0003-*.patch` | `p105-stage2`: early `cowftl-boot`, governor and sysctl tuning, deferred `fbkeyboard`. It does not remount `/` with `no_chk_data_crc`; don't add that back (see README). |
@@ -112,3 +113,4 @@ Read this file completely before editing any kernel source, FTL code, boot scrip
      - `/sys/kernel/debug/cowftl/stats` shows `replayed 0`.
 5. After any change to `ipad/cowftl-guard`, run `tests/guard_test.sh` on the iPad. It works on a scratch tmpfs and doesn't touch cowftl.
 6. Before a new module goes onto a volume with data on it, open a dump of that volume with it in KVM (`GUEST=vm-image.sh`, or `GUEST=vm-gc.sh` to make GC run over it). `tests/ipad-gc.py` runs the same GC test on the device. It fills the volume and leaves its files for you to delete.
+7. After any change to `patches/`: apply all nine to a fresh clone at `78e4ea6`, run `test-apple-mtd-*.py` and `test-p105-nand-root.sh` in its `devices/a5/tests/`, and build the kernel from a clean Linux 6.12 tree, then `make kmod-arm ARMKDIR=` that tree. A tree that has been built in before hides files that Cascadia's installer doesn't list, patches that no longer fit, and what a `zImage` build leaves out (`Module.symvers`, `scripts/module.lds`).

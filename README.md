@@ -161,11 +161,18 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
   - Uncompressed data pages carry no checksum.
   - If you run `apple_ppn.read_if_ctrl` tighter than stock, a bus-capture error on those pages goes undetected.
 - **Patches.**
-  - 0001 to 0003 were made on 22 Dec 2026 with `git format-patch` from three commits on the author's Project-Cascadia branch `orchard-improvements`; 0004 followed on 27 Dec and goes on top of them. They apply, in order, to its base `6acb8be`, which isn't published yet.
-  - What is public: the driver that 0001 changes, `apple_mtd.c`, in the author's Project-Cascadia fork at [`78e4ea6`](https://github.com/tyz30007/Project-Cascadia/tree/78e4ea6) (upstream Cascadia doesn't have it), and the flash split that cowftl needs, `apple_ftl.mtd_raw=N`, as [`apple_mtd-raw.patch`](https://github.com/tyz30007/ipad-mini1-linux/blob/main/patches/apple_mtd-raw.patch) in `ipad-mini1-linux`. The split and patch 0004 apply there as they are; 0001 to 0003 need rebasing.
+  - They go onto the author's public Project-Cascadia fork at [`78e4ea6`](https://github.com/tyz30007/Project-Cascadia/tree/78e4ea6): first the five in `patches/base/`, then 0001 to 0004 ([how](#3-the-kernel-and-cowftlko-for-the-ipad)). Upstream Cascadia doesn't have the NAND driver that they change.
+  - `patches/base/` is what that version lacks:
+    - 0001 repairs the build: `78e4ea6` can't be built from a clean kernel tree.
+    - 0002 is the flash split that cowftl needs, `apple_ftl.mtd_raw=N`. [`apple_mtd-raw.patch`](https://github.com/tyz30007/ipad-mini1-linux/blob/main/patches/apple_mtd-raw.patch) in `ipad-mini1-linux` makes the same change, so take only one of the two.
+    - 0003 starts `cowftl-boot`.
+    - 0004 leaves out some 3,900 page reads while the two parts are being registered. They took 5.7 s of every start.
+    - 0005 is an interrupt fix by Berkay Kösebay, from [OrchardLinux](https://github.com/OrchardLinux/linux/pull/318).
+  - Before 27 Dec 2026, 0001 to 0003 needed a version that isn't public. 0001 also had two faults: Cascadia's installer didn't know its new header, so a clean build stopped there, and one of Cascadia's tests failed with it. And neither the command that stood here nor `make kmod-arm` could build `cowftl.ko` against a kernel of which only the `zImage` had been built.
   - Patch 0003 no longer remounts the UBIFS root with `no_chk_data_crc`. The NAND's ECC doesn't cover bus-capture errors, so the UBIFS data CRC is the check that catches them.
   - The author's iPad runs patches 0001 and 0002 since kernel `#57` (22 Dec 2026) and 0004 since `#65` (26 Dec; currently `#66`), so cowftl uses batched twin-bus NAND I/O. Its NAND driver and its `init` are newer than this base, and its starts are faster ([docs/ROOT.md](docs/ROOT.md#a-whole-start)).
-  - **The base with all four patches, and cowftl from here, has run only in KVM** (27 Dec 2026, with a model of the NAND controller, on a PC's kernel): 173 starts from both roots, 34 of them cut off, one at each flash write of a start, and 40 more cuts under load (3,897 synced files, none lost); 43 checks, 0 failed. That covers the NAND driver, both stages and cowftl, but not the base's `init` and not patch 0002.
+  - **The set published here has run only in KVM** (27 Dec 2026, with a model of the NAND controller, on a PC's kernel): 173 starts from both roots, 34 of them cut off, one at each flash write of a start, and 40 more cuts under load (3,447 synced files, none lost); 43 checks, 0 failed. That covers the NAND driver, both stages and cowftl, but not `init`, and not the changes for interrupts and I2C (0002, and 0005 in `base/`).
+  - The whole kernel builds with it from a clean Linux 6.12, by Cascadia's own script, and `cowftl.ko` against that. **Nobody has started that kernel on an iPad yet.**
   - `ipad/desktop-labwc` no longer waits for `/mnt/cowftl` or exports `MESA_SHADER_CACHE_DIR` (the deployed Mesa is built with `-Dshader-cache=disabled`).
 - **Power-off, with cowftl as a data volume beside a UBIFS root.** PID 1 on the iPad (`/sbin/p105-stage2`) remounts only `/` read-only before it powers off. `ipad/cowftl-guard`, which `cowftl-boot` starts, unmounts the cowftl mounts and runs `rmmod cowftl` inside PID 1's 2-second window, and logs to `/var/log/cowftl-guard.log`. Without it, every power-off left ext4 needing journal recovery and cowftl replaying its log. Verified on 22 Dec: done in 250 ms, and at the next boot there was no ext4 recovery and 0 log entries replayed. Its on-device test is `tests/guard_test.sh`. With the root itself on cowftl there is nothing to detach: the root is made read-only, and the next start replays the log.
 - **Hot-library bind mounts (deprecated).** If `/mnt/cowftl/hotlibs/manifest.txt` exists, `ipad/cowftl-boot` bind-mounts copies of the four largest desktop libraries from cowftl over `/usr/lib`. Don't create that manifest, for two reasons:
@@ -182,6 +189,7 @@ The faster whole-file reads did not make cold launches faster. A launch faults i
 ├── ftl_*.c / ftl_*.h         # cowftl: B-tree, delta log, batched I/O, block driver
 ├── Kbuild / Makefile         # Kernel module + host userspace simulator & test builds
 ├── patches/
+│   ├── base/                                       # What the public Project-Cascadia lacks; these go first
 │   ├── 0001-apple-mtd-twin-bus-batch-io.patch      # apple_mtd_read_batch / prog_batch
 │   ├── 0002-aic1-irq-eoi-affinity-and-i2c-flush.patch
 │   ├── 0003-p105-stage2-cowftl-and-tuning.patch
@@ -226,18 +234,28 @@ GUEST=vm-rootcuts.sh MEM=3000 SEED=1 tests/vmtest.sh 10    # power cuts of a run
 ```
 Each script says at its top what else it can do.
 
-### 3. Cross-compiling `cowftl.ko` for ARMv7 (`P105AP` / kernel 6.12)
-Apply `patches/0001-apple-mtd-twin-bus-batch-io.patch` and `patches/0002-aic1-irq-eoi-affinity-and-i2c-flush.patch` to your Cascadia A5 Linux tree (see [Status](#status-and-known-limitations): they apply to Project-Cascadia `6acb8be` and may need rebasing elsewhere). Build your kernel (`zImage`), then build the out-of-tree module against that kernel build tree:
+### 3. The kernel and `cowftl.ko` for the iPad
+The kernel is the author's public Project-Cascadia with the nine patches from here, in this order (what they are, and what hasn't been tried: [Status](#status-and-known-limitations)). With both projects side by side:
 
 ```bash
-make -C /path/to/linux-build M="$PWD" ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- modules
+git clone https://github.com/tyz30007/Project-Cascadia.git
+cd Project-Cascadia
+git checkout -b cowftl 78e4ea6
+git am ../cowftl-apple-a5/patches/base/*.patch ../cowftl-apple-a5/patches/*.patch
+```
+
+Build the kernel as Cascadia's README says (`./cascadia a5 kernel`, `rootfs`, `build`). Then build the module against exactly that kernel. This uses Cascadia's Docker image, so the PC needs no cross-compiler:
+
+```bash
+cd ../cowftl-apple-a5
+make kmod-arm ARMKDIR=$PWD/../Project-Cascadia/devices/a5/build/linux    # makes build/kmod-arm/cowftl.ko
 ```
 
 ### 4. Deploying and verifying on the device
 ```bash
 # Copy the module and stamp the kernel it was built for.  (With the root on cowftl the module in use
 # is the one in the kernel's RAM disk: docs/ROOT.md)
-scp -O cowftl.ko root@10.55.0.2:/lib/modules/$(ssh root@10.55.0.2 uname -r)/extra/cowftl.ko
+scp -O build/kmod-arm/cowftl.ko root@10.55.0.2:/lib/modules/$(ssh root@10.55.0.2 uname -r)/extra/cowftl.ko
 ssh root@10.55.0.2 'uname -v > /lib/modules/$(uname -r)/extra/cowftl.kernel'
 
 # Check the B-tree and block reference counts live
