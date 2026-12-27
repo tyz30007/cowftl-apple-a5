@@ -52,7 +52,7 @@ Three things stand in the way of that mistake. They are a net, not a permission:
 
 ## Is it faster?
 
-Reading is about as fast as from UBIFS; which of the two is ahead depends on how the reader asks. The desktop does come up sooner than it used to, but other things have changed as well, so that isn't the file system's doing alone.
+Reading files is about as fast as from UBIFS; which of the two is ahead depends on how the reader asks. Going through many directories takes longer, and so does a small synced write. The desktop does come up sooner than it used to, but other things have changed as well, so that isn't the file system's doing alone.
 
 ### The same files on both
 
@@ -65,7 +65,7 @@ Both sides are fresh copies of the same 3,051 files, directories and links, writ
 | loading `waybar` and its libraries | 1.07 s | 1.17 s | 9% longer |
 | finding every `*.conf` | 0.33 s | 0.42 s | 27% longer |
 | 50 small files, each synced | 0.37 s | 0.38 s | 3% longer |
-| **this version, with `gather`** (stage 1b) | | | |
+| **with `gather`** (stage 1b) | | | |
 | what a start of the iPad reads, two readers | 3.19 s | 3.50 s | 10% longer |
 | the same files, each side read in its fastest way | 2.66 s | 2.37 s | **11% less** |
 | loading `waybar` and its libraries | 1.05 s | 1.06 s | the same: the rounds overlap |
@@ -73,6 +73,7 @@ Both sides are fresh copies of the same 3,051 files, directories and links, writ
 | 50 small files, each synced | 0.38 s | 0.38 s | the same |
 
 - **The fastest way** is four readers for UBIFS. For cowftl it is two readers that ask for 512 KiB more than they need right now (`posix_fadvise(WILLNEED)`), so that `gather` always finds requests waiting. UBIFS has no read-ahead that could be asked for.
+- The module with `gather` was the first of 26 Dec. What changed later that day (mounting, free space for writes) doesn't touch reading.
 - With `gather` switched off, two ordinary readers need 3.73 s instead of 3.50 s.
 - cowftl needs less CPU time: 1.74 s against 2.64 s for a start's files, each side in its fastest way.
 - "50 small files" is `dd conv=fsync`, started 50 times. Starting `dd` is a good part of it.
@@ -94,9 +95,11 @@ Seconds after the kernel's start, one start each, both shut down properly before
 
 How soon the root is there depends on how much of cowftl's log has to be replayed. In the four ordinary starts that were recorded it was mounted after 0.90, 0.95, 1.05 and 1.26 s, with 0, 0, 5,107 and 16,067 entries.
 
+**With the patches published here a start takes longer than this, from either root.** Both starts in the table used a newer `init` of the author's, which isn't published yet. The `init` of the published base connects USB anew before it looks for a root. A comment in the newer one puts that at 0.9 to 2.0 s; it has not been measured for this page.
+
 **This doesn't compare two file systems.** The kernels differ, and so does `boot-preload`, a program that reads a start's files ahead (it isn't part of this repository). It matters a lot:
 
-- At first the desktop did *not* come sooner from cowftl. `labwc`'s icon library opens 705 directories, 640 of them empty. On UBIFS they are entries of an index that is in memory. On ext4 each is a block of its own, read one after the other. `labwc` took about 3 s to get ready instead of 1.7.
+- At first the desktop did *not* come sooner from cowftl. `labwc`'s icon library opens some 700 directories, most of them empty. On UBIFS they are entries of an index that is in memory. On ext4 each is a block of its own, read one after the other. `labwc` took about 3 s to get ready instead of 1.7.
 - Since the evening of 26 Dec `boot-preload` reads the file system's own blocks (directories, inodes, block maps) ahead as well, and `labwc` takes about 1.6 s.
 
 What reading them ahead gains, in starts after real power cuts. Medians, seconds after the root is mounted, lowest and highest in brackets:
@@ -112,7 +115,8 @@ Every start, also those that are in no median: [root-starts-20261226.txt](root-s
 
 ### What it costs
 
-- **More flash writes for small synced files:** 1,497 pages against UBIFS's 812 for 400 of them. Counted in KVM, with the iPad's NAND driver and a copy of its root: [root-kvm-20261226.txt](root-kvm-20261226.txt).
+- **More flash writes for small synced writes:** 1,497 pages against UBIFS's 812 for 400 of them. Counted in KVM, with the iPad's NAND driver and a copy of its root: [root-kvm-20261226.txt](root-kvm-20261226.txt).
+- **More time for them as well:** 6.01 ms against 3.74 ms for a new 4 KiB file, on the iPad on 17 Dec with an older version ([README](../README.md#earlier-versions-as-a-data-volume-beside-the-ubifs-root)). They haven't been timed one by one on the iPad since. The KVM run of 26 Dec has 5.47 against 3.49 ms, but those are a model's times.
 - **RAM:** the map and two small tables take 4.4 bytes for every 4 KiB of the volume, 6.7 MiB at this size. The buffers come on top.
 
 ## How it was tested
