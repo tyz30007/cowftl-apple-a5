@@ -2774,6 +2774,205 @@ static int t_v6_duckdb_all(void)
  * ago, in a log page, which is laid out differently.  A read of several sectors
  * that begins in a data page must not take a log page for another one.
  */
+/*
+ * What ftl_blk.c does with the reads of many requests: ask where each sector is,
+ * read the pages in one batch, take each sector out of its page.  That has to
+ * give what an ordinary read gives.  With @flushed nothing is left in RAM, and
+ * then only sectors in the log may be refused.
+ */
+struct gather_seen {
+	u32 got, refused, in_log;	/* sectors; in_log: compressed into a log page */
+};
+
+static int gather_compare(struct env *e, bool flushed, struct gather_seen *seen)
+{
+	struct ftl *f = e->ftl;
+	u32 lba[96], ppa[96], at[96], pgs[16], n = 0, npgs = 0, i, k, l = 0;
+	u8 *buf = ftl_dma_alloc((size_t)16 * e->geo.page_size);
+
+	CHECK(buf != NULL, "alloc");
+	mutex_lock(&f->lock);
+	for (i = 0; i < 96; i++) {
+		u32 real = FTL_PPA_NONE;
+
+		l = i % 6 ? l + 1 : rnd_below(e->nsec);	/* short runs, as files are */
+		if (l >= e->nsec) {
+			CHECK(!ftl_read_where(f, l, &ppa[n]), "sector %u of %u", l, e->nsec);
+			continue;
+		}
+		CHECK(ftl_map_lookup(f, l, &real) == 0, "lookup %u", l);
+		if (!ftl_read_where(f, l, &ppa[n])) {
+			seen->refused++;
+			if (real != FTL_PPA_NONE && ftl_ppa_is_comp(real) &&
+			    f->bi[ftl_ppa_blk(f, real)].state == FTL_BS_LOG)
+				seen->in_log++;
+			CHECK(!flushed || (real != FTL_PPA_NONE &&
+					   f->bi[ftl_ppa_blk(f, real)].state == FTL_BS_LOG),
+			      "sector %u refused, ppa %x", l, real);
+			continue;
+		}
+		CHECK(ppa[n] == real, "sector %u: %x, mapped to %x", l, ppa[n], real);
+		if (real != FTL_PPA_NONE) {
+			for (k = 0; k < npgs && pgs[k] != ftl_ppa_page(f, real); k++)
+				;
+			if (k == 16)
+				continue;
+			if (k == npgs)
+				pgs[npgs++] = ftl_ppa_page(f, real);
+			at[n] = k;
+		}
+		lba[n++] = l;
+	}
+	CHECK(ftl_nand_read_pages_vec(f, pgs, npgs, buf) == 0, "batch of %u", npgs);
+	for (i = 0; i < n; i++) {
+		if (ppa[i] == FTL_PPA_NONE)
+			memset(e->rbuf, 0, e->geo.sec_size);
+		else
+			CHECK(ftl_read_decode(f, ppa[i], buf + (size_t)at[i] * e->geo.page_size,
+					      e->rbuf) == 0, "sector %u, ppa %x", lba[i], ppa[i]);
+		CHECK(decode(e, lba[i], e->rbuf) == (long)e->ver[lba[i]],
+		      "sector %u: version %ld, not %u", lba[i],
+		      decode(e, lba[i], e->rbuf), e->ver[lba[i]]);
+	}
+	mutex_unlock(&f->lock);
+	ftl_dma_free(buf);
+	seen->got += n;
+	return 0;
+}
+
+/* A request's sectors in one call, with what ftl_blk.c makes of the request's flags. */
+static int op_write_run(struct env *e, u32 lba, u32 n, bool cold, bool hot)
+{
+	static u8 buf[16 * 4096];
+	u32 i;
+	int ret;
+
+	for (i = 0; i < n; i++)
+		fill(e, lba + i, e->next_ver + i, buf + i * e->geo.sec_size);
+	mutex_lock(&e->ftl->lock);
+	ret = ftl_write_sectors(e->ftl, lba, n, buf, cold, hot);
+	mutex_unlock(&e->ftl->lock);
+	for (i = 0; i < n; i++) {
+		pend_add(e, lba + i, e->next_ver);
+		e->ver[lba + i] = e->next_ver++;
+	}
+	return ret;
+}
+
+static int t_gather(void)
+{
+	static const struct ftl_params all = {
+		.memdelta_max = 1024, .log_max_blocks = 4, .write_batch = 4,
+		.inline_defer = true, .compress = true, .comp_inline = true,
+		.ext_log = true, .hotcold = true, .dualbus = true, .cbw_gc = true,
+		.zero_elide = true, .fast_cksum = true, .varint_leaves = true,
+		.inc_gc = true, .cascade_codec = true, .cdata_cache = true,
+	};
+	static const struct ftl_params plain = { .memdelta_max = 1024 };
+	struct gather_seen seen = { 0 };
+	u32 round, i;
+	struct env e;
+
+	for (round = 0; round < 2; round++) {
+		CHECK(env_init(&e, 16384, 32, 48, 4096, round ? &plain : &all, 31 + round) == 0, "init");
+		CHECK(do_format(&e) == 0, "format");
+		e.comp_end = e.nsec / 2;
+		for (i = 0; i < 12000; i++) {
+			u32 r = rnd_below(100), lba = rnd_below(e.nsec), n = 1 + rnd_below(8);
+
+			n = min(n, e.nsec - lba);
+			if (r < 40) {
+				CHECK(op_write_run(&e, lba, n, true, false) == 0, "cold write");
+			} else if (r < 60) {
+				for (; n--; lba++)
+					CHECK(op_write(&e, lba) == 0, "write");
+			} else if (r < 80) {	/* a small synced one: it goes into the log */
+				CHECK(op_write_run(&e, lba, n, false, true) == 0, "hot write");
+				CHECK(op_flush(&e) == 0, "flush");
+				if (rnd_below(4) == 0)
+					CHECK(gather_compare(&e, true, &seen) == 0, "op %u, synced", i);
+			} else if (r < 84) {
+				CHECK(op_trim(&e, lba, n) == 0, "trim");
+			} else if (r < 90) {
+				CHECK(op_flush(&e) == 0, "flush");
+				CHECK(gather_compare(&e, true, &seen) == 0, "op %u, flushed", i);
+			} else if (r < 99) {
+				CHECK(gather_compare(&e, false, &seen) == 0, "op %u", i);
+			} else {
+				CHECK(do_unmount(&e) == 0 && do_mount(&e) == 0, "remount");
+				CHECK(gather_compare(&e, true, &seen) == 0, "op %u, mounted", i);
+			}
+		}
+		CHECK(check_structure(&e) == 0, "structure");
+		env_free(&e);
+	}
+	fprintf(stderr, "  gather: %u sectors right; refused %u, %u of them compressed into a log page\n",
+		seen.got, seen.refused, seen.in_log);
+	CHECK(seen.in_log > 200 && seen.got > 5 * seen.refused, "not the case to test");
+
+	/* no L2P table: there is nowhere to look */
+	CHECK(env_init(&e, 16384, 32, 48, 4096, &(struct ftl_params){ .no_l2p = true }, 5) == 0, "init");
+	CHECK(do_format(&e) == 0 && op_write(&e, 1) == 0 && op_flush(&e) == 0, "no L2P");
+	mutex_lock(&e.ftl->lock);
+	CHECK(!ftl_read_where(e.ftl, 1, &i), "no L2P");
+	mutex_unlock(&e.ftl->lock);
+	env_free(&e);
+	return 0;
+}
+
+/* One page of a batch was corrected: its block is rewritten, the other fifteen are not. */
+static int t_batch_flips(void)
+{
+	struct ftl_params par = { .memdelta_max = 1024 };
+	u32 pgs[16], n = 0, i, k, marked, which;
+	unsigned long long reads;
+	struct env e;
+	u8 *buf, *one;
+
+	CHECK(env_init(&e, 16384, 16, 64, 4096, &par, 9) == 0 && do_format(&e) == 0, "init");
+	for (i = 0; i < e.nsec * 3 / 4; i++)
+		CHECK(op_write(&e, i) == 0, "write");
+	CHECK(op_flush(&e) == 0, "flush");
+	buf = ftl_dma_alloc(16 * 16384);
+	one = ftl_dma_alloc(16384);
+	CHECK(buf && one, "alloc");
+	mutex_lock(&e.ftl->lock);
+	for (i = 0; i < e.nsec * 3 / 4 && n < 16; i++) {	/* sixteen blocks */
+		u32 ppa;
+
+		CHECK(ftl_map_lookup(e.ftl, i, &ppa) == 0 && ppa != FTL_PPA_NONE, "lookup");
+		for (k = 0; k < n && pgs[k] / 16 != ftl_ppa_blk(e.ftl, ppa); k++)
+			;
+		if (k == n)
+			pgs[n++] = ftl_ppa_page(e.ftl, ppa);
+	}
+	CHECK(n == 16, "%u blocks", n);
+	for (which = 0; which < 16; which++) {
+		e.sim->flip_page = pgs[which];
+		CHECK(ftl_nand_read_pages_vec(e.ftl, pgs, 16, buf) == 0, "batch");
+		for (marked = 0, i = 0; i < e.geo.nblocks; i++)
+			marked += !!(e.ftl->bi[i].flags & FTL_BF_SCRUB);
+		CHECK(marked == 1 && e.ftl->bi[pgs[which] / 16].flags & FTL_BF_SCRUB,
+		      "page %u corrected: %u blocks marked", which, marked);
+		/* until it has been rewritten, reading it costs no more than any other */
+		reads = e.ftl->stats.reads;
+		CHECK(ftl_nand_read_pages_vec(e.ftl, pgs, 16, buf) == 0, "batch");
+		CHECK(e.ftl->stats.reads - reads == 16, "%llu reads", e.ftl->stats.reads - reads);
+		e.sim->flip_page = 0xffffffffU;
+		for (i = 0; i < 16; i++) {
+			CHECK(ftl_nand_read(e.ftl, pgs[i], 0, one, 16384) == 0, "read");
+			CHECK(!memcmp(one, buf + i * 16384, 16384), "page %u differs", i);
+		}
+		e.ftl->bi[pgs[which] / 16].flags &= ~FTL_BF_SCRUB;
+	}
+	CHECK(e.ftl->stats.scrub_marks == 16, "%llu marks", (unsigned long long)e.ftl->stats.scrub_marks);
+	mutex_unlock(&e.ftl->lock);
+	ftl_dma_free(buf);
+	ftl_dma_free(one);
+	env_free(&e);
+	return 0;
+}
+
 static int t_batch_read_log(void)
 {
 	struct ftl_geo geo;
@@ -3993,6 +4192,8 @@ static const struct tdef tests[] = {
 	{ "v5_crash_sweep", t_v5_crash_sweep },
 	{ "v6_duckdb_all", t_v6_duckdb_all },
 	{ "batch_read_log", t_batch_read_log },
+	{ "gather", t_gather },
+	{ "batch_flips", t_batch_flips },
 	{ "v6_crash_sweep", t_v6_crash_sweep },
 	{ "v6_cstream_batch", t_v6_cstream_batch },
 	{ "v6_batch_space", t_v6_batch_space },

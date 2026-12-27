@@ -427,6 +427,10 @@ struct ftl_stats {
 	u64 morsel_overlaps;		/* dual-core async decompress/compress overlaps */
 	u64 ic_arena_saved;		/* bytes saved by compressed inline arena */
 	u64 mvcc_fast_reads;		/* non-blocking MVCC RAM reads during commit/erase */
+	/* reads collected from several requests */
+	u64 gathers, gather_pgs;	/* batches and their flash pages */
+	u64 gather_reqs, gather_secs;	/* requests and sectors in them */
+	u64 gather_redo;		/* batches read again request by request */
 };
 
 /* Stateful incremental partial-block GC cursor (SQLite auto_vacuum=INCREMENTAL) */
@@ -813,6 +817,8 @@ int ftl_peek_sec_size(const struct ftl_nand_ops *ops, void *ctx, u32 page_size,
 /* ---- sector I/O (ftl_io.c) ----------------------------------------------- */
 int ftl_read_sector(struct ftl *ftl, u32 lba, void *dst);
 int ftl_read_sectors(struct ftl *ftl, u32 lba, u32 n, void *dst);
+bool ftl_read_where(const struct ftl *ftl, u32 lba, u32 *ppa);
+int ftl_read_decode(const struct ftl *ftl, u32 ppa, const u8 *pg, void *dst);
 int ftl_read_sectors_sink(struct ftl *ftl, u32 lba, u32 n,
 			  const struct ftl_read_sink *sink);
 int ftl_read_mvcc_ram(const struct ftl *ftl, u32 lba, u32 n,

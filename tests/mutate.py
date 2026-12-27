@@ -25,7 +25,7 @@ TESTS = ["basic", "splits", "random_small", "torn_tail", "reuse_before_sync",
          "ec_after_crash", "ec_anchor", "ec_crash_long", "inline_flush", "inline_prog_fail",
          "format_upgrade", "crash_sweep_mount", "v6_batch_space",
          "nested_commit_gc", "nested_commit_flush", "nested_commit_pre_evac",
-         "log_fail", "batch_read_log"]
+         "log_fail", "batch_read_log", "gather", "batch_flips"]
 
 # name: (file, old, new, what it breaks)
 MUTATIONS = {
@@ -235,6 +235,18 @@ MUTATIONS = {
         "\t\t\tif (user_streams_have(ftl, lba) ||\n\t\t\t    ftl->stats.commits != commits)",
         "\t\t\tif (user_streams_have(ftl, lba) || commits > ftl->stats.commits)",
         "a trim goes on along a tree extent from before the commit"),
+    "gather-ram": ("ftl_io.c",
+        "lba >= ftl->user_sectors ||\n\t    user_streams_have(ftl, lba))",
+        "lba >= ftl->user_sectors)",
+        "reads collected from many requests miss data that is still in RAM"),
+    "gather-log": ("ftl_io.c",
+        "\treturn *ppa == FTL_PPA_NONE ||\n\t       ftl->bi[ftl_ppa_blk(ftl, *ppa)].state != FTL_BS_LOG;",
+        "\treturn true;",
+        "reads collected from many requests take a log page for a data page"),
+    "batch-flips-all": ("ftl_meta.c",
+        "\tint ret = 0;\n\n\tfor (i = 0; i < npages; i++)\n\t\tif (ftl->bi[pages[i] / g->ppb].flags & FTL_BF_SCRUB)\n\t\t\treturn 0;",
+        "\tint ret = 0;\n\n\tfor (i = 0; i < npages; i++) {\n\t\tftl->bi[pages[i] / g->ppb].flags |= FTL_BF_SCRUB;\n\t\tftl->stats.scrub_marks++;\n\t}\n\treturn 0;",
+        "one corrected page has every block of its batch rewritten"),
 }
 
 

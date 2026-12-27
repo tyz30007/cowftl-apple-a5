@@ -293,6 +293,28 @@ int ftl_nand_read_pages(struct ftl *ftl, u32 page, u32 npages, void *buf)
 	return ret;
 }
 
+/*
+ * A page of a batch was corrected, and the driver doesn't say which.  Read them
+ * once more one by one, so that only its block is marked to be rewritten: the
+ * pages of a batch can be from as many blocks.  If one of these blocks is marked
+ * already, it is taken to be that one; should there be another besides, it shows
+ * when the marked one has been rewritten.
+ */
+static int vec_find_corrected(struct ftl *ftl, const u32 *pages, u32 npages, u8 *buf)
+{
+	const struct ftl_geo *g = &ftl->geo;
+	u32 i;
+	int ret = 0;
+
+	for (i = 0; i < npages; i++)
+		if (ftl->bi[pages[i] / g->ppb].flags & FTL_BF_SCRUB)
+			return 0;
+	for (i = 0; i < npages && ret >= 0; i++)
+		ret = ftl_nand_read(ftl, pages[i], 0, buf + (size_t)i * g->page_size,
+				    g->page_size);
+	return ret;
+}
+
 int ftl_nand_read_pages_vec(struct ftl *ftl, const u32 *pages, u32 npages,
 			    void *buf)
 {
@@ -318,18 +340,7 @@ int ftl_nand_read_pages_vec(struct ftl *ftl, const u32 *pages, u32 npages,
 	ftl->stats.reads += npages;
 	ftl->stats.batch_reads++;
 	ftl->stats.batch_read_pgs += npages;
-	if (ret > 0) {
-		for (i = 0; i < npages; i++) {
-			u32 blk = pages[i] / g->ppb;
-
-			if (blk < g->nblocks && !(ftl->bi[blk].flags & FTL_BF_SCRUB)) {
-				ftl->bi[blk].flags |= FTL_BF_SCRUB;
-				ftl->stats.scrub_marks++;
-			}
-		}
-		ret = 0;
-	}
-	return ret;
+	return ret > 0 ? vec_find_corrected(ftl, pages, npages, buf) : ret;
 }
 
 int ftl_nand_prog(struct ftl *ftl, u32 page, const void *buf)

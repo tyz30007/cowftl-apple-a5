@@ -35,6 +35,7 @@
 #include <linux/moduleparam.h>
 #include <linux/blkdev.h>
 #include <linux/bio.h>
+#include <linux/ioprio.h>
 #include <linux/backing-dev.h>
 #include <linux/mtd/mtd.h>
 #if __has_include(<linux/mtd/apple_mtd.h>)
@@ -162,6 +163,10 @@ static bool p_morsel = true;
 module_param_named(morsel, p_morsel, bool, 0444);
 MODULE_PARM_DESC(morsel, "v6: DuckDB dual-core morsel-driven ping-pong read/write pipelining");
 
+static bool p_gather = true;
+module_param_named(gather, p_gather, bool, 0644);
+MODULE_PARM_DESC(gather, "Read the flash pages of all waiting requests in one batch, and unpack it while the next is read (default Y; can be changed while mounted)");
+
 static unsigned int p_user_sectors;
 module_param_named(user_sectors, p_user_sectors, uint, 0444);
 MODULE_PARM_DESC(user_sectors, "Exported size override in sectors (testing, format only)");
@@ -181,6 +186,49 @@ struct cowftl_rdec_job {
 	struct page **pages;
 	u32 *offs;
 	int err;
+};
+
+/*
+ * A batch of flash pages for all the read requests that were waiting.  Bigger
+ * than any one of them needs, so that both NAND buses have work: a request of a
+ * boot is two or three pages, and a page takes a bus about 1 ms.
+ */
+#define COWFTL_GATHER_PGS	16	/* what apple_mtd reads at once */
+#define COWFTL_GATHER_SECS	256
+#define COWFTL_GATHER_REQS	128
+#define COWFTL_GATHER_UNIT	16	/* sectors one core unpacks before it looks for more */
+#define COWFTL_GATHER_UNITS	(COWFTL_GATHER_REQS + COWFTL_GATHER_SECS / COWFTL_GATHER_UNIT)
+#define COWFTL_GATHER_LOOK	128	/* waiting requests looked at for one batch */
+#define COWFTL_GATHER_PASS	4	/* batches the oldest request may be passed over */
+
+struct cowftl_gsec {
+	struct page *page;	/* where it goes */
+	u32 off;
+	u32 ppa;		/* FTL_PPA_NONE: zeroes */
+	u32 pg;			/* index into the batch's flash pages */
+};
+
+struct cowftl_greq {
+	struct bio *bio;
+	atomic_t left;		/* units not unpacked yet */
+	int err;
+};
+
+struct cowftl_gunit {
+	u16 req, first, n;
+};
+
+struct cowftl_gather {
+	struct cowftl_dev *dev;
+	struct work_struct work;
+	u8 *buf;		/* the flash pages */
+	u32 max_pgs, npgs, nsecs, nreqs, nunits;
+	u32 bus_pgs[2];		/* of npgs: twin blocks are on different buses */
+	atomic_t next;		/* unit to unpack next: whichever core is free takes it */
+	u32 pgs[COWFTL_GATHER_PGS];
+	struct cowftl_gsec *secs;
+	struct cowftl_greq *reqs;
+	struct cowftl_gunit *units;
 };
 
 struct cowftl_wenc_job {
@@ -227,6 +275,9 @@ struct cowftl_dev {
 	u8 *wpipe_out[2];	/* double-buffered compressed write morsels */
 	struct page **pipe_pages;	/* COWFTL_COALESCE_SECS bio page pointers */
 	u32 *pipe_offs;			/* COWFTL_COALESCE_SECS bio page offsets */
+	struct cowftl_gather *gather;	/* two: one is unpacked while the other is read */
+	u32 gather_cur;
+	u32 gather_passed;	/* batches made since the oldest request could have gone */
 	struct dentry *dbg;
 };
 
@@ -1187,6 +1238,244 @@ static void cowftl_end_bio(struct bio *bio, blk_status_t sts)
 	bio_endio(bio);
 }
 
+/* ---- reads collected from all waiting requests ----------------------------- */
+
+/*
+ * Unpack what is left of a batch.  Runs on the companion core, and on the
+ * worker's too when that has nothing to read; each takes the next unit until
+ * there is none.  A request is completed with its last unit.  Needs no lock:
+ * the pages are in the batch's own buffer, and where the sectors are in them was
+ * looked up under ftl->lock.
+ */
+static void gather_unpack(struct cowftl_gather *g)
+{
+	const struct ftl *ftl = g->dev->ftl;
+	u32 sec = ftl->geo.sec_size, u;
+
+	while ((u = (u32)atomic_inc_return(&g->next) - 1) < g->nunits) {
+		const struct cowftl_gunit *un = &g->units[u];
+		struct cowftl_greq *rq = &g->reqs[un->req];
+		u32 i;
+
+		for (i = un->first; i < (u32)un->first + un->n; i++) {
+			const struct cowftl_gsec *gs = &g->secs[i];
+			const u8 *pg = g->buf + (size_t)gs->pg * ftl->geo.page_size;
+			u8 *dst = kmap_local_page(gs->page);
+			int ret = 0;
+
+			if (gs->ppa == FTL_PPA_NONE)
+				memset(dst + gs->off, 0, sec);
+			else
+				ret = ftl_read_decode(ftl, gs->ppa, pg, dst + gs->off);
+			flush_dcache_page(gs->page);
+			kunmap_local(dst);
+			if (ret)
+				WRITE_ONCE(rq->err, ret);
+		}
+		/* full barrier: whoever is last sees every core's err and data */
+		if (atomic_dec_and_test(&rq->left))
+			cowftl_end_bio(rq->bio, errno_to_blk_status(READ_ONCE(rq->err)));
+	}
+}
+
+static void cowftl_gather_work(struct work_struct *work)
+{
+	gather_unpack(container_of(work, struct cowftl_gather, work));
+}
+
+/*
+ * Add a request to the batch.  False, with the batch as it was: it doesn't fit,
+ * or it has to be read the ordinary way (a sector in RAM or in the log, a
+ * buffer that isn't made of whole sectors).
+ */
+static bool gather_add(struct cowftl_gather *g, struct bio *bio)
+{
+	const struct ftl *ftl = g->dev->ftl;
+	u32 sec = ftl->geo.sec_size, nsecs = bio->bi_iter.bi_size / sec;
+	u32 lba = bio->bi_iter.bi_sector >> (ilog2(sec) - SECTOR_SHIFT);
+	u32 npgs = g->npgs, n = g->nsecs, left, u;
+	u32 bus_pgs[2] = { g->bus_pgs[0], g->bus_pgs[1] };
+	struct bvec_iter iter;
+	struct bio_vec bv;
+
+	if (!nsecs || bio->bi_iter.bi_size & (sec - 1) ||
+	    g->nreqs == COWFTL_GATHER_REQS || nsecs > COWFTL_GATHER_SECS - n ||
+	    lba >= ftl->user_sectors || nsecs > ftl->user_sectors - lba)
+		return false;
+	bio_for_each_segment(bv, bio, iter) {
+		u32 o;
+
+		if (bv.bv_len & (sec - 1))
+			return false;
+		for (o = 0; o < bv.bv_len; o += sec, lba++, n++) {
+			struct cowftl_gsec *gs = &g->secs[n];
+			u32 page, k;
+
+			if (!ftl_read_where(ftl, lba, &gs->ppa))
+				return false;
+			gs->page = bv.bv_page;
+			gs->off = bv.bv_offset + o;
+			gs->pg = 0;
+			if (gs->ppa == FTL_PPA_NONE)
+				continue;
+			page = ftl_ppa_page(ftl, gs->ppa);
+			/* the last one, mostly; a page is read once however many want it */
+			for (k = npgs; k > 0 && g->pgs[k - 1] != page; k--)
+				;
+			if (!k) {
+				/*
+				 * The batch takes as long as the bus with more
+				 * pages: keep them even, except for a request
+				 * that is alone in it.
+				 */
+				u32 bus = page / ftl->geo.ppb & 1;
+
+				if (npgs == g->max_pgs ||
+				    (g->nreqs && bus_pgs[bus] >= g->max_pgs / 2))
+					return false;
+				bus_pgs[bus]++;
+				g->pgs[npgs++] = page;
+				k = npgs;
+			}
+			gs->pg = k - 1;
+		}
+	}
+	g->reqs[g->nreqs].bio = bio;
+	g->reqs[g->nreqs].err = 0;
+	left = 0;
+	for (u = g->nsecs; u < n; u += COWFTL_GATHER_UNIT, left++)
+		g->units[g->nunits++] = (struct cowftl_gunit){
+			.req = g->nreqs, .first = u,
+			.n = min_t(u32, COWFTL_GATHER_UNIT, n - u),
+		};
+	atomic_set(&g->reqs[g->nreqs].left, left);
+	g->nreqs++;
+	g->npgs = npgs;
+	g->bus_pgs[0] = bus_pgs[0];
+	g->bus_pgs[1] = bus_pgs[1];
+	g->nsecs = n;
+	return true;
+}
+
+static void gather_reset(struct cowftl_gather *g)
+{
+	g->npgs = g->nsecs = g->nreqs = g->nunits = 0;
+	g->bus_pgs[0] = g->bus_pgs[1] = 0;
+}
+
+/*
+ * Somebody is waiting for this one: directories, inodes and block maps, and
+ * every reader that hasn't put itself into the idle class (as one that reads
+ * ahead for later should).
+ */
+static bool read_urgent(const struct bio *bio)
+{
+	return bio->bi_opf & (REQ_META | REQ_PRIO) ||
+	       IOPRIO_PRIO_CLASS(bio->bi_ioprio) != IOPRIO_CLASS_IDLE;
+}
+
+/* Move what fits from the reads at the head of @batch into @g; the others stay, in their order. */
+static void gather_fill(struct cowftl_gather *g, struct bio_list *batch, bool urgent_only)
+{
+	struct bio_list stay;
+	struct bio *bio;
+	u32 look = COWFTL_GATHER_LOOK;
+
+	bio_list_init(&stay);
+	while (look-- && g->npgs < g->max_pgs && (bio = bio_list_peek(batch)) &&
+	       bio_op(bio) == REQ_OP_READ) {
+		bio_list_pop(batch);
+		if ((urgent_only && !read_urgent(bio)) || !gather_add(g, bio))
+			bio_list_add(&stay, bio);
+	}
+	bio_list_merge_head(batch, &stay);
+}
+
+/*
+ * Read the flash pages of as many of the reads at the head of @batch as one
+ * batch holds.  False: the first of them is not for this, nothing was done.
+ * Reads change places with reads only, never with a write or a flush.
+ */
+static bool cowftl_gather_reads(struct cowftl_dev *dev, struct bio_list *batch)
+{
+	struct cowftl_gather *g = &dev->gather[dev->gather_cur];
+	struct ftl *ftl = dev->ftl;
+	struct bio *oldest = bio_list_peek(batch), *bio;
+	bool more, urgent = false;
+	int ret = 0;
+	u32 i;
+
+	/* Its last batch may still be unpacked.  Not under the lock: nothing here needs it yet. */
+	flush_work(&g->work);
+	if (!mutex_trylock(&ftl->lock)) {
+		/* a commit is running: the ordinary way may find the data in RAM */
+		if (smp_load_acquire(&ftl->mvcc_active))
+			return false;
+		mutex_lock(&ftl->lock);
+	}
+	gather_reset(g);
+	if (!gather_add(g, oldest)) {
+		mutex_unlock(&ftl->lock);
+		return false;
+	}
+	gather_reset(g);
+
+	/* what came in while the last batch was read */
+	spin_lock_irq(&dev->qlock);
+	bio_list_merge(batch, &dev->bios);
+	bio_list_init(&dev->bios);
+	atomic_set(&dev->fg_queued, 0);
+	spin_unlock_irq(&dev->qlock);
+
+	if (!read_urgent(oldest) && dev->gather_passed < COWFTL_GATHER_PASS) {
+		bio = oldest->bi_next;
+		for (; bio && bio_op(bio) == REQ_OP_READ && !urgent; bio = bio->bi_next)
+			urgent = read_urgent(bio);
+	}
+	if (urgent)
+		gather_fill(g, batch, true);
+	gather_fill(g, batch, false);
+	dev->gather_passed = bio_list_peek(batch) == oldest ? dev->gather_passed + 1 : 0;
+
+	if (g->nreqs == 1 && g->npgs == 1 && bio_list_empty(batch)) {
+		/* One page and nobody else waiting: the ordinary way keeps such pages (cc). */
+		bio_list_add_head(batch, g->reqs[0].bio);
+		mutex_unlock(&ftl->lock);
+		return false;
+	}
+	if (g->npgs)
+		ret = ftl_nand_read_pages_vec(ftl, g->pgs, g->npgs, g->buf);
+	ftl->stats.gathers++;
+	ftl->stats.gather_pgs += g->npgs;
+	ftl->stats.gather_reqs += g->nreqs;
+	ftl->stats.gather_secs += g->nsecs;
+	if (ret < 0) {
+		/* One bad page must not fail the others' requests: each on its own. */
+		ftl->stats.gather_redo++;
+		for (i = 0; i < g->nreqs; i++) {
+			struct bio *b = g->reqs[i].bio;
+
+			cowftl_end_bio(b, errno_to_blk_status(cowftl_read_bios(dev, &b, 1)));
+		}
+		dev->last_io = jiffies;
+		mutex_unlock(&ftl->lock);
+		return true;
+	}
+	ftl->stats.user_reads += g->nsecs;
+	dev->last_io = jiffies;
+	mutex_unlock(&ftl->lock);
+
+	atomic_set(&g->next, 0);
+	more = !bio_list_empty(batch) || atomic_read(&dev->fg_queued);
+	if (more || g->nunits > 1) {
+		queue_work(dev->pipe_wq, &g->work);
+		dev->gather_cur ^= 1;
+	}
+	if (!more)
+		gather_unpack(g);
+	return true;
+}
+
 static void cowftl_io_work(struct work_struct *work)
 {
 	struct cowftl_dev *dev = container_of(work, struct cowftl_dev, io_work);
@@ -1244,6 +1533,14 @@ static void cowftl_io_work(struct work_struct *work)
 				u32 bi;
 				int rret;
 
+				if (dev->gather && READ_ONCE(p_gather)) {
+					bio_list_add_head(&batch, bio);
+					if (cowftl_gather_reads(dev, &batch)) {
+						cond_resched();
+						continue;
+					}
+					bio_list_pop(&batch);
+				}
 				rbios[0] = bio;
 				while (nb < COWFTL_COALESCE_MAX && !bio_list_empty(&batch)) {
 					struct bio *nxt = bio_list_peek(&batch);
@@ -1536,6 +1833,10 @@ static int stats_show(struct seq_file *m, void *v)
 		   s->codec_const, s->codec_ztrim, s->codec_lz4, s->codec_raw,
 		   s->cc_hit, s->cc_miss, s->bio_coalesced, s->morsel_overlaps,
 		   s->ic_arena_saved, (long long)atomic64_read(&dev->mvcc_fast_reads));
+	seq_printf(m, "gather: batches %llu pages %llu requests %llu sectors %llu one by one again %llu (gather %d, up to %u pages)\n",
+		   s->gathers, s->gather_pgs, s->gather_reqs, s->gather_secs,
+		   s->gather_redo, dev->gather && p_gather,
+		   dev->gather ? dev->gather[0].max_pgs : 0);
 	seq_printf(m, "erases %llu (fail %llu) commits %llu gc data %llu node %llu moved %llu walk_p2l %llu\n",
 		   s->erases, s->erase_fail, s->commits, s->gc_data_blocks,
 		   s->gc_node_blocks, s->gc_moved, s->walk_p2l);
@@ -1717,6 +2018,53 @@ static int cowftl_add_disk(struct cowftl_dev *dev)
 	return 0;
 }
 
+static void gather_free(struct cowftl_dev *dev)
+{
+	u32 i;
+
+	if (!dev->gather)
+		return;
+	for (i = 0; i < 2; i++) {
+		ftl_dma_free(dev->gather[i].buf);
+		kvfree(dev->gather[i].secs);
+		kfree(dev->gather[i].reqs);
+		kfree(dev->gather[i].units);
+	}
+	kfree(dev->gather);
+	dev->gather = NULL;
+}
+
+/* Both batches' memory.  Without it reads go the ordinary way. */
+static void gather_alloc(struct cowftl_dev *dev)
+{
+	u32 i, pgs;
+
+	dev->gather = kcalloc(2, sizeof(*dev->gather), GFP_KERNEL);
+	if (!dev->gather)
+		return;
+	for (i = 0; i < 2; i++) {
+		struct cowftl_gather *g = &dev->gather[i];
+
+		g->dev = dev;
+		INIT_WORK(&g->work, cowftl_gather_work);
+		/* 256 KiB in one piece may be too much to ask for */
+		for (pgs = COWFTL_GATHER_PGS; pgs >= 4 && !g->buf; pgs /= 2) {
+			size_t len = (size_t)pgs * dev->ftl->geo.page_size;
+
+			g->buf = kmalloc(ALIGN(len, FTL_DMA_ALIGN), GFP_KERNEL | __GFP_NOWARN);
+			g->max_pgs = pgs;
+		}
+		g->secs = kvcalloc(COWFTL_GATHER_SECS, sizeof(*g->secs), GFP_KERNEL);
+		g->reqs = kcalloc(COWFTL_GATHER_REQS, sizeof(*g->reqs), GFP_KERNEL);
+		g->units = kcalloc(COWFTL_GATHER_UNITS, sizeof(*g->units), GFP_KERNEL);
+		if (!g->buf || !g->secs || !g->reqs || !g->units) {
+			pr_warn("cowftl: no memory to read requests together\n");
+			gather_free(dev);
+			return;
+		}
+	}
+}
+
 static void cowftl_free(struct cowftl_dev *dev)
 {
 	if (dev->bg_wq)
@@ -1726,6 +2074,7 @@ static void cowftl_free(struct cowftl_dev *dev)
 	if (dev->pipe_wq)
 		destroy_workqueue(dev->pipe_wq);
 	ftl_dma_free(dev->rbuf2);
+	gather_free(dev);	/* after pipe_wq, which unpacks from it */
 	kvfree(dev->lz4_work2);
 	kvfree(dev->wpipe_out[0]);
 	kvfree(dev->wpipe_out[1]);
@@ -1803,6 +2152,8 @@ static int __init cowftl_init(void)
 			}
 		}
 	}
+	if (dev->pipe_wq && dev->ftl->l2p)
+		gather_alloc(dev);
 	ret = cowftl_add_disk(dev);
 	if (ret)
 		goto err_unmount;
@@ -1838,6 +2189,8 @@ static void __exit cowftl_exit(void)
 	WRITE_ONCE(dev->stopping, true);
 	cancel_delayed_work_sync(&dev->bg_work);
 	flush_workqueue(dev->wq);	/* completes the queued ones */
+	if (dev->pipe_wq)
+		flush_workqueue(dev->pipe_wq);	/* and the reads it was still unpacking */
 	mutex_lock(&dev->ftl->lock);
 	ret = ftl_unmount(dev->ftl);
 	mutex_unlock(&dev->ftl->lock);

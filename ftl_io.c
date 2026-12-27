@@ -1693,6 +1693,32 @@ static bool in_cdata_page(const struct ftl *ftl, u32 lba)
 	       !user_streams_have(ftl, lba);
 }
 
+/*
+ * Where @lba is on the flash, for a read that collects its pages from many
+ * requests first: in a data page, or nowhere (FTL_PPA_NONE: zeroes).  False:
+ * it is in RAM or in the log, so ftl_read_sectors_sink() has to read it.
+ */
+bool ftl_read_where(const struct ftl *ftl, u32 lba, u32 *ppa)
+{
+	if (!ftl->l2p || lba >= ftl->l2p_n || lba >= ftl->user_sectors ||
+	    user_streams_have(ftl, lba))
+		return false;
+	*ppa = ftl->l2p[lba];
+	return *ppa == FTL_PPA_NONE ||
+	       ftl->bi[ftl_ppa_blk(ftl, *ppa)].state != FTL_BS_LOG;
+}
+
+/* One sector out of @pg, the flash page that @ppa is in.  Needs no lock. */
+int ftl_read_decode(const struct ftl *ftl, u32 ppa, const u8 *pg, void *dst)
+{
+	u32 sec = ftl->geo.sec_size;
+
+	if (ftl_ppa_is_comp(ppa))
+		return ftl_cdata_decode_slot(ftl, pg, ftl_ppa_slot(ftl, ppa), dst);
+	memcpy(dst, pg + ftl_ppa_slot(ftl, ppa) * sec, sec);
+	return 0;
+}
+
 int ftl_read_sectors_sink(struct ftl *ftl, u32 lba, u32 n,
 			  const struct ftl_read_sink *sink)
 {
