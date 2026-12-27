@@ -95,7 +95,7 @@ Seconds after the kernel's start, one start each, both shut down properly before
 
 How soon the root is there depends on how much of cowftl's log has to be replayed. In the four ordinary starts that were recorded it was mounted after 0.90, 0.95, 1.05 and 1.26 s, with 0, 0, 5,107 and 16,067 entries.
 
-**With the patches published here a start takes longer than this, from either root.** Both starts in the table used a newer `init` of the author's, which isn't published yet. The `init` of the published base connects USB anew before it looks for a root. A comment in the newer one puts that at 0.9 to 2.0 s; it has not been measured for this page.
+**With the patches published here a start takes longer than this, from either root.** Both starts in the table used a newer `init` of the author's, which isn't published yet. The `init` in the patches' base connects USB anew before it looks for a root. A comment in the newer one puts that at 0.9 to 2.0 s; it has not been measured for this page.
 
 **This doesn't compare two file systems.** The kernels differ, and so does `boot-preload`, a program that reads a start's files ahead (it isn't part of this repository). It matters a lot:
 
