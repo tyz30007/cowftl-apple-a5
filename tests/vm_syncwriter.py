@@ -133,6 +133,10 @@ def fail_a_log_page(m, fd, used):
         m.write(fd, rng.randrange(used), 1)
         if i % 100 == 0 and open(SIM + 'fail_log').read().strip() == '0':
             return
+        # GC writes the log out after every block it collects, so no page gets full while it runs all the time: let the idle
+        # worker collect some blocks ahead, as it does while everything is read back
+        if i % 3000 == 2999:
+            time.sleep(3)
     print('FAIL no log page filled up')
     sys.exit(1)
 
