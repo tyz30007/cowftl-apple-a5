@@ -183,7 +183,9 @@ MUTATIONS = {
     "batch-no-room": ("ftl_io.c",
         "s->next_page + npages <= ftl->geo.ppb - 1)\n\t\treturn 0;\n\treturn ftl_ensure_free(ftl);",
         "s->next_page < ftl->geo.ppb - 1 && npages)\n\t\treturn 0;\n\treturn ftl_ensure_free(ftl);",
-        "a batch of pages that crosses the end of its block fails with ENOSPC"),
+        "a batch of pages that crosses the end of its block fails with ENOSPC",
+        # since 26 Dec 2026 a second look, right before the block is opened, makes up for the first one: both have to go
+        ("ftl_io.c", "\t\tif (!sid_is_user_stream(sid) || ftl->nfree > ftl->reserve ||", "\t\tif (1 ||")),
     "gc-shares-page-buffer": ("ftl_meta.c",
         "\tftl->gc_pg = ftl_dma_alloc(geo->page_size);",
         "\tftl->gc_pg = ftl->pg_b;",
