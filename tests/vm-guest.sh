@@ -392,6 +392,8 @@ if [ -x "$MU/ubiformat" ] && modprobe nandsim $NAND_ID && modprobe ubi && modpro
     check "UBI re-attaches the root part cleanly" "$MU/ubiattach" -p /dev/mtd$r0
     "$MU/ubidetach" -p /dev/mtd$r0
     rmmod ubifs ubi nandsim 2>/dev/null
+elif [ ! -x "$MU/ubiformat" ]; then
+    info "no mtd-utils: ipad-nand.sh on nandsim skipped"
 else
     fail "nandsim + ubi for ipad-nand.sh"
 fi
