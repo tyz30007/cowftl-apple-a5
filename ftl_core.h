@@ -386,10 +386,10 @@ struct ftl_ws {
 	u32 src;		/* ppa it was loaded from, FTL_PPA_NONE if new */
 };
 
-#define FTL_IC_SLOTS		512	/* cached live inline sectors (2x slots) */
-#define FTL_IC_HSIZE		1024	/* power-of-2 open-addressing hash table */
+#define FTL_IC_SLOTS		1024	/* cached live inline sectors */
+#define FTL_IC_HSIZE		2048	/* power-of-2 open-addressing hash table */
 #define FTL_IC_HMASK		(FTL_IC_HSIZE - 1)
-#define FTL_IC_ARENA_SIZE	(256U * 1024U)	/* Memgraph compact 256 KiB arena (-768 KiB!) */
+#define FTL_IC_ARENA_SIZE	(256U * 1024U)	/* compact 256 KiB compressed inline arena */
 
 struct ftl_ncache_ent {
 	u32 ppa;
@@ -537,10 +537,13 @@ struct ftl {
 	u8 *pg_b;		/* data reads, GC page reads, mount scans */
 	u32 pg_b_page;		/* cached full data page in pg_b, or FTL_PPA_NONE */
 	u8 *gc_pg;		/* GC source page: a commit nested in GC reuses pg_b */
+	u8 *evac_cbuf;		/* compressed WAL evacuation DMA page */
+	struct ftl_cpage evac_cp;
 	u8 *rbuf;		/* multi-page batch read DMA buffer */
 	u32 rbuf_pages;		/* capacity of rbuf in NAND pages */
 	u8 *lz4_work;		/* FTL_LZ4_WORKMEM_SIZE scratch for LZ4 compress */
 	u8 *comp_tmp;		/* 1 sector + overhead scratch for LZ4 compress */
+	u8 *evac_comp_tmp;	/* separate scratch for commit evacuation (never aliases comp_tmp) */
 	u8 *walk_pg[FTL_MAX_TREE_DEPTH];
 	u32 *gc_p2l;		/* ppb * max(spp, cmax_slots) */
 

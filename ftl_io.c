@@ -1355,10 +1355,17 @@ assign_lanes:
 			ret = ftl_commit(ftl);
 			if (ret)
 				return ret;
+			goto assign_lanes;
 		}
-		ret = ftl_log_make_room(ftl, chunk_slots);
-		if (ret)
-			return ret;
+		{
+			u64 commits = ftl->stats.commits;
+
+			ret = ftl_log_make_room(ftl, chunk_slots);
+			if (ret)
+				return ret;
+			if (ftl->stats.commits != commits)
+				goto assign_lanes;
+		}
 		open = false;
 		for (l = 0; l < lanes; l++)
 			open |= used[l] && (cs->blk[l] == FTL_BLK_NONE ||
@@ -3288,24 +3295,172 @@ static int evac_write_pages(struct ftl *ftl)
 	return 0;
 }
 
+/* Program one evacuated FTL_MAGIC_CDATA page during commit: reserve allowed, no log. */
+static int evac_write_cpage(struct ftl *ftl)
+{
+	struct ftl_cstream *cs = &ftl->cst[FTL_CST_USER];
+	struct ftl_cpage *ecp = &ftl->evac_cp;
+	const struct ftl_geo *g = &ftl->geo;
+	u8 *buf = ftl->evac_cbuf;
+	u32 i, page = 0, blk = 0, tries = 0;
+	int ret;
+
+	if (!ecp->nslots)
+		return 0;
+	for (i = 0; i < ecp->nslots; i++) {
+		put_unaligned_le16(ecp->sl_off[i], buf + FTL_HDR_SIZE + i * 4);
+		put_unaligned_le16(ecp->sl_len[i], buf + FTL_HDR_SIZE + i * 4 + 2);
+	}
+	if (ecp->nslots < FTL_COMP_MAX_SLOTS)
+		memset(buf + FTL_HDR_SIZE + ecp->nslots * 4, 0,
+		       (FTL_COMP_MAX_SLOTS - ecp->nslots) * 4);
+	if (!ftl->par.fast_cksum && ecp->data_off < g->page_size)
+		memset(buf + ecp->data_off, 0, g->page_size - ecp->data_off);
+
+	for (;;) {
+		if (cs->blk[0] == FTL_BLK_NONE || cs->next_page[0] >= g->ppb - 1) {
+			if (cs->blk[0] != FTL_BLK_NONE)
+				cstream_close_block(ftl, FTL_CST_USER, 0);
+			ret = cstream_open_block(ftl, FTL_CST_USER, 0, true);
+			if (ret)
+				return ret;
+		}
+		blk = cs->blk[0];
+		page = ftl_blk_page(ftl, blk, cs->next_page[0]);
+		ftl_hdr_init(ftl, buf, FTL_MAGIC_CDATA, ftl->sb_seq,
+			     ecp->nslots | (blk << 16), ecp->data_off,
+			     ftl->par.fast_cksum ? 1U : 0U);
+		if (ftl->par.fast_cksum)
+			ftl_cdata_seal_fast(ftl, buf, ecp->data_off);
+		else
+			ftl_hdr_seal(ftl, buf);
+		ret = ftl_nand_prog(ftl, page, buf);
+		if (ret >= 0)
+			break;
+		ftl->stats.prog_fail++;
+		ftl->bi[blk].flags |= FTL_BF_RETIRE;
+		ftl_blk_set_state(ftl, blk, FTL_BS_CLOSED);
+		cs->blk[0] = FTL_BLK_NONE;
+		if (++tries > 4) {
+			ftl_set_ro(ftl, ret, "evac cdata program");
+			return ret;
+		}
+	}
+
+	ftl->stats.prog_data++;
+	ftl->stats.comp_pages++;
+	ftl->stats.evac_pages++;
+	if (ftl->par.fast_cksum)
+		ftl->stats.fast_cksum_pages++;
+	ftl->bi[blk].total_slots += ecp->nslots;
+	for (i = 0; i < ecp->nslots; i++) {
+		u32 ppa = ftl_comp_ppa(page, i);
+
+		ret = ftl_map_update_nolog(ftl, ecp->lba[i], ppa);
+		if (ret)
+			return ret;
+		cs->p2l[0][cs->next_page[0] * ftl->cmax_slots + i] = ecp->lba[i];
+	}
+	cs->next_page[0]++;
+	ecp->nslots = 0;
+	ecp->data_off = FTL_CDATA_HDR_SIZE;
+	return 0;
+}
+
+static int evac_stage_comp(struct ftl *ftl, u32 lba, const u8 *blob,
+			   u32 clen, u8 codec)
+{
+	struct ftl_cpage *ecp = &ftl->evac_cp;
+	const struct ftl_geo *g = &ftl->geo;
+	u32 idx;
+	int ret;
+
+	if (!ecp->nslots)
+		ecp->data_off = FTL_CDATA_HDR_SIZE;
+	if (ecp->nslots >= ftl->cmax_slots ||
+	    ecp->data_off + clen > g->page_size) {
+		ret = evac_write_cpage(ftl);
+		if (ret)
+			return ret;
+	}
+	idx = ecp->nslots++;
+	ecp->lba[idx] = lba;
+	ecp->sl_off[idx] = (u16)ecp->data_off;
+	ecp->sl_len[idx] = ftl_pack_clen(clen, codec);
+	memcpy(ftl->evac_cbuf + ecp->data_off, blob, clen);
+	ecp->data_off += clen;
+	return 0;
+}
+
+static int evac_stage_raw(struct ftl *ftl, u32 lba, const void *raw,
+			  bool use_comp)
+{
+	struct ftl_stream *s = &ftl->st[FTL_ST_USER];
+	const struct ftl_geo *g = &ftl->geo;
+	u32 sec = g->sec_size;
+	u32 cap_slots = s->cap_pages * g->spp;
+	u32 j;
+	int ret;
+
+	if (use_comp && ftl->evac_comp_tmp && (ftl->par.cascade_codec || ftl->lz4_work)) {
+		u32 clen = 0;
+		u8 codec = FTL_CODEC_LZ4;
+
+		if (ftl_encode_sector_cascade(sec, ftl->par.cascade_codec, raw,
+					      ftl->evac_comp_tmp, sec - (sec >> 3),
+					      ftl->lz4_work, &clen,
+					      &codec) == 0)
+			return evac_stage_comp(ftl, lba, ftl->evac_comp_tmp, clen,
+					       codec);
+	}
+	if (s->nslots >= cap_slots) {
+		ret = evac_write_pages(ftl);
+		if (ret)
+			return ret;
+	}
+	j = s->nslots++;
+	s->slot[j].lba = lba;
+	s->slot[j].old_ppa = FTL_PPA_NONE;
+	s->slot[j].logged = false;
+	if (lba < s->min_lba)
+		s->min_lba = lba;
+	if (lba > s->max_lba)
+		s->max_lba = lba;
+	memcpy(s->buf + (size_t)j * sec, raw, sec);
+	return 0;
+}
+
 /*
  * Commit, before the sweep: nothing the tree is about to point at may live in
  * a log block, since those are released once the superblock is durable.
  * Caller sorted memdelta by LBA so evacuated sectors pack into contiguous
  * extents automatically.
+ *
+ * When compression is enabled (v6), already-compressed WAL blobs are copied
+ * straight into FTL_BK_CDATA without decompressing/recompressing, cutting
+ * fsync-storm commit evacuation pages by ~2x+.
  */
 int ftl_evacuate_log_data(struct ftl *ftl)
 {
 	struct ftl_stream *s = &ftl->st[FTL_ST_USER];
 	const struct ftl_geo *g = &ftl->geo;
+	u32 sec = g->sec_size;
 	u32 cap_slots = s->cap_pages * g->spp;
+	bool use_comp = ftl->cmax_slots && ftl->evac_cbuf &&
+			ftl->cst[FTL_CST_USER].p2l[0] &&
+			(ftl->cst[FTL_CST_USER].blk[0] != FTL_BLK_NONE ||
+			 ftl->nfree > 4);
 	bool need = false;
-	u32 i, j, cached_page = FTL_PPA_NONE;
+	u32 i, cached_page = FTL_PPA_NONE;
 	int ret;
+
+	ftl->evac_cp.nslots = 0;
+	ftl->evac_cp.data_off = FTL_CDATA_HDR_SIZE;
 
 	for (i = 0; i < ftl->md.n; i++) {
 		const struct ftl_delta *e = &ftl->md.ent[i];
 		u32 pg, slot;
+		int ic_idx;
 
 		if (e->type != FTL_D_PUT ||
 		    ftl->bi[ftl_ppa_blk(ftl, e->ppa)].state != FTL_BS_LOG)
@@ -3313,11 +3468,6 @@ int ftl_evacuate_log_data(struct ftl *ftl)
 		need = true;
 		if (stream_find(s, e->lba) >= 0)
 			continue;
-		if (s->nslots >= cap_slots) {
-			ret = evac_write_pages(ftl);
-			if (ret)
-				return ret;
-		}
 		if (ftl->cmax_slots && ftl->cst[FTL_CST_USER].nslots) {
 			struct ftl_cstream *cs = &ftl->cst[FTL_CST_USER];
 			u32 cp_i, sl_i;
@@ -3328,13 +3478,73 @@ int ftl_evacuate_log_data(struct ftl *ftl)
 				u32 clen;
 				u8 codec;
 
-				if (ftl_codec_entry_ok(cp->sl_len[sl_i], g->sec_size,
-						       &clen, &codec) &&
-				    ftl_decode_sector_codec(g->sec_size,
-							    pbuf + cp->sl_off[sl_i],
-							    clen, codec,
-							    s->buf + (size_t)s->nslots * g->sec_size) == 0) {
-					j = s->nslots++;
+				if (ftl_codec_entry_ok(cp->sl_len[sl_i], sec,
+						       &clen, &codec)) {
+					if (use_comp && codec != FTL_CODEC_RAW) {
+						ret = evac_stage_comp(ftl, e->lba,
+								      pbuf + cp->sl_off[sl_i],
+								      clen, codec);
+						if (ret)
+							return ret;
+						cp->lba[sl_i] = FTL_LBA_NONE;
+						continue;
+					}
+					if (s->nslots >= cap_slots) {
+						ret = evac_write_pages(ftl);
+						if (ret)
+							return ret;
+					}
+					if (ftl_decode_sector_codec(sec,
+								    pbuf + cp->sl_off[sl_i],
+								    clen, codec,
+								    s->buf + (size_t)s->nslots * sec) == 0) {
+						u32 j = s->nslots++;
+
+						s->slot[j].lba = e->lba;
+						s->slot[j].old_ppa = FTL_PPA_NONE;
+						s->slot[j].logged = false;
+						if (e->lba < s->min_lba)
+							s->min_lba = e->lba;
+						if (e->lba > s->max_lba)
+							s->max_lba = e->lba;
+						cp->lba[sl_i] = FTL_LBA_NONE;
+						continue;
+					}
+				}
+			}
+		}
+		ic_idx = ic_find_ro(ftl, e->ppa);
+		if (ic_idx >= 0) {
+			u32 clen;
+			u8 codec;
+
+			if (ftl_codec_entry_ok(ftl->ic_len[ic_idx], sec,
+					       &clen, &codec)) {
+				const u8 *iblob = ftl->ic_data + ftl->ic_off[ic_idx];
+
+				if (use_comp && codec != FTL_CODEC_RAW) {
+					ret = evac_stage_comp(ftl, e->lba, iblob,
+							      clen, codec);
+					if (ret)
+						return ret;
+					continue;
+				}
+				if (codec == FTL_CODEC_RAW && clen == sec) {
+					ret = evac_stage_raw(ftl, e->lba, iblob,
+							     use_comp);
+					if (ret)
+						return ret;
+					continue;
+				}
+				if (s->nslots >= cap_slots) {
+					ret = evac_write_pages(ftl);
+					if (ret)
+						return ret;
+				}
+				if (ftl_decode_sector_codec(sec, iblob, clen, codec,
+							    s->buf + (size_t)s->nslots * sec) == 0) {
+					u32 j = s->nslots++;
+
 					s->slot[j].lba = e->lba;
 					s->slot[j].old_ppa = FTL_PPA_NONE;
 					s->slot[j].logged = false;
@@ -3342,21 +3552,9 @@ int ftl_evacuate_log_data(struct ftl *ftl)
 						s->min_lba = e->lba;
 					if (e->lba > s->max_lba)
 						s->max_lba = e->lba;
-					cp->lba[sl_i] = FTL_LBA_NONE;
 					continue;
 				}
 			}
-		}
-		if (ic_read(ftl, e->ppa, s->buf + (size_t)s->nslots * g->sec_size)) {
-			j = s->nslots++;
-			s->slot[j].lba = e->lba;
-			s->slot[j].old_ppa = FTL_PPA_NONE;
-			s->slot[j].logged = false;
-			if (e->lba < s->min_lba)
-				s->min_lba = e->lba;
-			if (e->lba > s->max_lba)
-				s->max_lba = e->lba;
-			continue;
 		}
 		pg = ftl_ppa_page(ftl, e->ppa);
 		slot = ftl_ppa_slot(ftl, e->ppa);
@@ -3366,28 +3564,72 @@ int ftl_evacuate_log_data(struct ftl *ftl)
 				return -EIO;
 			cached_page = pg;
 		}
-		j = s->nslots++;
-		s->slot[j].lba = e->lba;
-		s->slot[j].old_ppa = FTL_PPA_NONE;
-		s->slot[j].logged = false;
-		if (e->lba < s->min_lba)
-			s->min_lba = e->lba;
-		if (e->lba > s->max_lba)
-			s->max_lba = e->lba;
 		if (ftl_ppa_is_comp(e->ppa)) {
 			u32 w1 = get_unaligned_le32(ftl->pg_b + FTL_H_W1);
 			u32 nent = w1 & FTL_LOG_NENT_MASK;
 			u32 k = (w1 >> FTL_LOG_INLINE_SHIFT) & FTL_LOG_NINLINE_MASK;
+			u32 tbl_off = FTL_HDR_SIZE + nent * FTL_LOG_ENT_SIZE;
+			u32 pay_start = tbl_off + k * 4;
 
+			if (slot >= k || k > FTL_COMP_MAX_SLOTS ||
+			    pay_start > g->page_size)
+				return -EUCLEAN;
+			if (use_comp) {
+				u32 off = get_unaligned_le16(ftl->pg_b + tbl_off + slot * 4);
+				u16 raw_clen = get_unaligned_le16(ftl->pg_b + tbl_off + slot * 4 + 2);
+				u32 clen;
+				u8 codec;
+
+				if (!ftl_codec_entry_ok(raw_clen, sec, &clen, &codec) ||
+				    off < pay_start || off + clen > g->page_size)
+					return -EUCLEAN;
+				if (codec != FTL_CODEC_RAW) {
+					ret = evac_stage_comp(ftl, e->lba,
+							      ftl->pg_b + off,
+							      clen, codec);
+					if (ret)
+						return ret;
+					continue;
+				}
+				ret = evac_stage_raw(ftl, e->lba, ftl->pg_b + off,
+						     use_comp);
+				if (ret)
+					return ret;
+				continue;
+			}
+			if (s->nslots >= cap_slots) {
+				ret = evac_write_pages(ftl);
+				if (ret)
+					return ret;
+			}
 			ret = ftl_log_decode_comp_inline(ftl, ftl->pg_b, nent, k,
 							 slot,
-							 s->buf + (size_t)j * g->sec_size);
+							 s->buf + (size_t)s->nslots * sec);
 			if (ret)
 				return ret;
+			{
+				u32 j = s->nslots++;
+
+				s->slot[j].lba = e->lba;
+				s->slot[j].old_ppa = FTL_PPA_NONE;
+				s->slot[j].logged = false;
+				if (e->lba < s->min_lba)
+					s->min_lba = e->lba;
+				if (e->lba > s->max_lba)
+					s->max_lba = e->lba;
+			}
 		} else {
-			memcpy(s->buf + (size_t)j * g->sec_size,
-			       ftl->pg_b + (size_t)slot * g->sec_size, g->sec_size);
+			ret = evac_stage_raw(ftl, e->lba,
+					     ftl->pg_b + (size_t)slot * sec,
+					     use_comp);
+			if (ret)
+				return ret;
 		}
+	}
+	if (ftl->evac_cp.nslots) {
+		ret = evac_write_cpage(ftl);
+		if (ret)
+			return ret;
 	}
 	if (need && s->nslots)
 		return evac_write_pages(ftl);

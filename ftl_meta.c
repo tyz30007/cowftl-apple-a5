@@ -1075,11 +1075,13 @@ struct ftl *ftl_create(const struct ftl_geo *geo, const struct ftl_nand_ops *ops
 	ftl->pg_a = ftl_dma_alloc(geo->page_size);
 	ftl->pg_b = ftl_dma_alloc(geo->page_size);
 	ftl->gc_pg = ftl_dma_alloc(geo->page_size);
+	ftl->evac_cbuf = ftl_dma_alloc(geo->page_size);
+	ftl->evac_comp_tmp = ftl_vzalloc(geo->sec_size + 64);
 	ftl->gc_p2l = ftl_vzalloc(sizeof(u32) * geo->ppb *
 				  max(geo->spp, FTL_COMP_MAX_SLOTS));
 	if (!ftl->bi || !ftl->bmap_free || !ftl->bmap_erased || !ftl->bmap_closed ||
 	    !ftl->gc_live_pgs || !ftl->pg_a || !ftl->pg_b || !ftl->gc_pg ||
-	    !ftl->gc_p2l)
+	    !ftl->evac_cbuf || !ftl->evac_comp_tmp || !ftl->gc_p2l)
 		goto err;
 	if (ops && ops->read_pages) {
 		u32 bp;
@@ -1320,6 +1322,8 @@ void ftl_destroy(struct ftl *ftl)
 	ftl_dma_free(ftl->pg_a);
 	ftl_dma_free(ftl->pg_b);
 	ftl_dma_free(ftl->gc_pg);
+	ftl_dma_free(ftl->evac_cbuf);
+	ftl_vfree(ftl->evac_comp_tmp);
 	ftl_vfree(ftl->bi);
 	ftl_btree_free(ftl);
 	ftl_log_free(ftl);
