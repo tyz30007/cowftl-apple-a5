@@ -1075,7 +1075,7 @@ struct ftl *ftl_create(const struct ftl_geo *geo, const struct ftl_nand_ops *ops
 	ftl->pg_a = ftl_dma_alloc(geo->page_size);
 	ftl->pg_b = ftl_dma_alloc(geo->page_size);
 	ftl->gc_pg = ftl_dma_alloc(geo->page_size);
-	ftl->evac_cbuf = ftl_dma_alloc(geo->page_size);
+	ftl->evac_cbuf = ftl_dma_alloc((size_t)FTL_EVAC_BATCH * geo->page_size);
 	ftl->evac_comp_tmp = ftl_vzalloc(geo->sec_size + 64);
 	ftl->gc_p2l = ftl_vzalloc(sizeof(u32) * geo->ppb *
 				  max(geo->spp, FTL_COMP_MAX_SLOTS));

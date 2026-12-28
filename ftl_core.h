@@ -536,9 +536,11 @@ struct ftl {
 	u8 *pg_a;		/* node writes, superblock, EC, summaries */
 	u8 *pg_b;		/* data reads, GC page reads, mount scans */
 	u32 pg_b_page;		/* cached full data page in pg_b, or FTL_PPA_NONE */
+#define FTL_EVAC_BATCH		4		/* dual-bus batched compressed evac pages */
 	u8 *gc_pg;		/* GC source page: a commit nested in GC reuses pg_b */
-	u8 *evac_cbuf;		/* compressed WAL evacuation DMA page */
-	struct ftl_cpage evac_cp;
+	u8 *evac_cbuf;		/* FTL_EVAC_BATCH * page_size compressed WAL evac DMA buf */
+	struct ftl_cpage evac_cp[FTL_EVAC_BATCH];
+	u32 evac_cur_pg;
 	u8 *rbuf;		/* multi-page batch read DMA buffer */
 	u32 rbuf_pages;		/* capacity of rbuf in NAND pages */
 	u8 *lz4_work;		/* FTL_LZ4_WORKMEM_SIZE scratch for LZ4 compress */

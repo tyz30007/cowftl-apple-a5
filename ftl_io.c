@@ -3295,82 +3295,192 @@ static int evac_write_pages(struct ftl *ftl)
 	return 0;
 }
 
-/* Program one evacuated FTL_MAGIC_CDATA page during commit: reserve allowed, no log. */
-static int evac_write_cpage(struct ftl *ftl)
+/* Program batched evacuated FTL_MAGIC_CDATA pages across both buses during commit. */
+static int evac_write_cpages(struct ftl *ftl)
 {
 	struct ftl_cstream *cs = &ftl->cst[FTL_CST_USER];
-	struct ftl_cpage *ecp = &ftl->evac_cp;
 	const struct ftl_geo *g = &ftl->geo;
-	u8 *buf = ftl->evac_cbuf;
-	u32 i, page = 0, blk = 0, tries = 0;
+	u32 rem = 0, p, i;
 	int ret;
 
-	if (!ecp->nslots)
+	for (p = 0; p <= ftl->evac_cur_pg && p < FTL_EVAC_BATCH; p++) {
+		struct ftl_cpage *ecp = &ftl->evac_cp[p];
+		u8 *buf;
+
+		if (!ecp->nslots)
+			continue;
+		if (rem != p) {
+			ftl->evac_cp[rem] = *ecp;
+			memmove(ftl->evac_cbuf + (size_t)rem * g->page_size,
+				ftl->evac_cbuf + (size_t)p * g->page_size,
+				g->page_size);
+		}
+		buf = ftl->evac_cbuf + (size_t)rem * g->page_size;
+		for (i = 0; i < ftl->evac_cp[rem].nslots; i++) {
+			put_unaligned_le16(ftl->evac_cp[rem].sl_off[i],
+					   buf + FTL_HDR_SIZE + i * 4);
+			put_unaligned_le16(ftl->evac_cp[rem].sl_len[i],
+					   buf + FTL_HDR_SIZE + i * 4 + 2);
+		}
+		if (ftl->evac_cp[rem].nslots < FTL_COMP_MAX_SLOTS)
+			memset(buf + FTL_HDR_SIZE + ftl->evac_cp[rem].nslots * 4, 0,
+			       (FTL_COMP_MAX_SLOTS - ftl->evac_cp[rem].nslots) * 4);
+		if (!ftl->par.fast_cksum && ftl->evac_cp[rem].data_off < g->page_size)
+			memset(buf + ftl->evac_cp[rem].data_off, 0,
+			       g->page_size - ftl->evac_cp[rem].data_off);
+		rem++;
+	}
+	if (!rem) {
+		ftl->evac_cur_pg = 0;
+		ftl->evac_cp[0].nslots = 0;
+		ftl->evac_cp[0].data_off = FTL_CDATA_HDR_SIZE;
 		return 0;
-	for (i = 0; i < ecp->nslots; i++) {
-		put_unaligned_le16(ecp->sl_off[i], buf + FTL_HDR_SIZE + i * 4);
-		put_unaligned_le16(ecp->sl_len[i], buf + FTL_HDR_SIZE + i * 4 + 2);
 	}
-	if (ecp->nslots < FTL_COMP_MAX_SLOTS)
-		memset(buf + FTL_HDR_SIZE + ecp->nslots * 4, 0,
-		       (FTL_COMP_MAX_SLOTS - ecp->nslots) * 4);
-	if (!ftl->par.fast_cksum && ecp->data_off < g->page_size)
-		memset(buf + ecp->data_off, 0, g->page_size - ecp->data_off);
 
-	for (;;) {
-		if (cs->blk[0] == FTL_BLK_NONE || cs->next_page[0] >= g->ppb - 1) {
-			if (cs->blk[0] != FTL_BLK_NONE)
-				cstream_close_block(ftl, FTL_CST_USER, 0);
-			ret = cstream_open_block(ftl, FTL_CST_USER, 0, true);
-			if (ret)
+	while (rem > 0) {
+		u32 max_blk_pgs = g->ppb - 1;
+		u32 lanes = (cs->active_lanes == 2 && cs->p2l[1] &&
+			     (cs->blk[1] != FTL_BLK_NONE || ftl->nfree > 6)) ? 2 : 1;
+		u32 max_per_lane[2], used[2];
+		u8 p_lane[FTL_EVAC_BATCH];
+		u32 p_off[FTL_EVAC_BATCH];
+		u32 pvec[FTL_EVAC_BATCH];
+		u32 chunk, l, tries = 0;
+
+evac_assign_lanes:
+		used[0] = 0;
+		used[1] = 0;
+		for (l = 0; l < lanes; l++) {
+			if (cs->blk[l] != FTL_BLK_NONE &&
+			    cs->next_page[l] < max_blk_pgs)
+				max_per_lane[l] = max_blk_pgs - cs->next_page[l];
+			else
+				max_per_lane[l] = max_blk_pgs;
+		}
+		chunk = 0;
+		for (p = 0; p < rem; p++) {
+			u8 ln = (lanes == 2) ? (u8)((cs->lane_toggle + p) & 1U) : 0;
+
+			if (used[ln] >= max_per_lane[ln])
+				break;
+			p_lane[p] = ln;
+			p_off[p] = used[ln]++;
+			chunk++;
+		}
+
+		for (;;) {
+			for (l = 0; l < lanes; l++) {
+				if (!used[l])
+					continue;
+				if (cs->blk[l] == FTL_BLK_NONE ||
+				    cs->next_page[l] + used[l] > max_blk_pgs) {
+					if (cs->blk[l] != FTL_BLK_NONE)
+						cstream_close_block(ftl, FTL_CST_USER, l);
+					ret = cstream_open_block(ftl, FTL_CST_USER, l, true);
+					if (ret) {
+						if (ret == -ENOSPC && lanes == 2 &&
+						    l == 1 && cs->blk[0] != FTL_BLK_NONE) {
+							lanes = 1;
+							goto evac_assign_lanes;
+						}
+						return ret;
+					}
+				}
+			}
+			for (p = 0; p < chunk; p++) {
+				u8 *buf = ftl->evac_cbuf + (size_t)p * g->page_size;
+				const struct ftl_cpage *ecp = &ftl->evac_cp[p];
+				u8 ln = p_lane[p];
+				u32 blk = cs->blk[ln];
+
+				pvec[p] = ftl_blk_page(ftl, blk,
+						       cs->next_page[ln] + p_off[p]);
+				ftl_hdr_init(ftl, buf, FTL_MAGIC_CDATA, ftl->sb_seq,
+					     ecp->nslots | (blk << 16), ecp->data_off,
+					     ftl->par.fast_cksum ? 1U : 0U);
+				if (ftl->par.fast_cksum)
+					ftl_cdata_seal_fast(ftl, buf, ecp->data_off);
+				else
+					ftl_hdr_seal(ftl, buf);
+			}
+			if (chunk > 1) {
+				if (used[0] && used[1])
+					ret = ftl_nand_prog_pages_vec(ftl, pvec, chunk,
+								      ftl->evac_cbuf);
+				else
+					ret = ftl_nand_prog_pages(ftl, pvec[0], chunk,
+								  ftl->evac_cbuf);
+			} else {
+				ret = ftl_nand_prog(ftl, pvec[0], ftl->evac_cbuf);
+			}
+			if (ret >= 0)
+				break;
+			ftl->stats.prog_fail++;
+			for (l = 0; l < lanes; l++) {
+				if (!used[l] || cs->blk[l] == FTL_BLK_NONE)
+					continue;
+				ftl->bi[cs->blk[l]].flags |= FTL_BF_RETIRE;
+				ftl_blk_set_state(ftl, cs->blk[l], FTL_BS_CLOSED);
+				cs->blk[l] = FTL_BLK_NONE;
+			}
+			if (++tries > 4) {
+				ftl_set_ro(ftl, ret, "evac cdata program");
 				return ret;
+			}
 		}
-		blk = cs->blk[0];
-		page = ftl_blk_page(ftl, blk, cs->next_page[0]);
-		ftl_hdr_init(ftl, buf, FTL_MAGIC_CDATA, ftl->sb_seq,
-			     ecp->nslots | (blk << 16), ecp->data_off,
-			     ftl->par.fast_cksum ? 1U : 0U);
+
+		ftl->stats.prog_data += chunk;
+		ftl->stats.comp_pages += chunk;
+		ftl->stats.evac_pages += chunk;
 		if (ftl->par.fast_cksum)
-			ftl_cdata_seal_fast(ftl, buf, ecp->data_off);
-		else
-			ftl_hdr_seal(ftl, buf);
-		ret = ftl_nand_prog(ftl, page, buf);
-		if (ret >= 0)
-			break;
-		ftl->stats.prog_fail++;
-		ftl->bi[blk].flags |= FTL_BF_RETIRE;
-		ftl_blk_set_state(ftl, blk, FTL_BS_CLOSED);
-		cs->blk[0] = FTL_BLK_NONE;
-		if (++tries > 4) {
-			ftl_set_ro(ftl, ret, "evac cdata program");
-			return ret;
+			ftl->stats.fast_cksum_pages += chunk;
+
+		for (p = 0; p < chunk; p++) {
+			const struct ftl_cpage *ecp = &ftl->evac_cp[p];
+			u8 ln = p_lane[p];
+			u32 blk = cs->blk[ln];
+			u32 ppage = pvec[p];
+			u32 p2l_base = (cs->next_page[ln] + p_off[p]) * ftl->cmax_slots;
+
+			ftl->bi[blk].total_slots += ecp->nslots;
+			for (i = 0; i < ecp->nslots; i++) {
+				u32 ppa = ftl_comp_ppa(ppage, i);
+
+				ret = ftl_map_update_nolog(ftl, ecp->lba[i], ppa);
+				if (ret)
+					return ret;
+				cs->p2l[ln][p2l_base + i] = ecp->lba[i];
+			}
+		}
+		for (l = 0; l < lanes; l++)
+			cs->next_page[l] += used[l];
+		if (lanes == 2)
+			cs->lane_toggle = (u8)((cs->lane_toggle + chunk) & 1U);
+
+		if (chunk < rem) {
+			u32 left = rem - chunk;
+
+			memmove(&ftl->evac_cp[0], &ftl->evac_cp[chunk],
+				left * sizeof(ftl->evac_cp[0]));
+			memmove(ftl->evac_cbuf,
+				ftl->evac_cbuf + (size_t)chunk * g->page_size,
+				(size_t)left * g->page_size);
+			rem = left;
+		} else {
+			rem = 0;
 		}
 	}
 
-	ftl->stats.prog_data++;
-	ftl->stats.comp_pages++;
-	ftl->stats.evac_pages++;
-	if (ftl->par.fast_cksum)
-		ftl->stats.fast_cksum_pages++;
-	ftl->bi[blk].total_slots += ecp->nslots;
-	for (i = 0; i < ecp->nslots; i++) {
-		u32 ppa = ftl_comp_ppa(page, i);
-
-		ret = ftl_map_update_nolog(ftl, ecp->lba[i], ppa);
-		if (ret)
-			return ret;
-		cs->p2l[0][cs->next_page[0] * ftl->cmax_slots + i] = ecp->lba[i];
-	}
-	cs->next_page[0]++;
-	ecp->nslots = 0;
-	ecp->data_off = FTL_CDATA_HDR_SIZE;
+	ftl->evac_cur_pg = 0;
+	ftl->evac_cp[0].nslots = 0;
+	ftl->evac_cp[0].data_off = FTL_CDATA_HDR_SIZE;
 	return 0;
 }
 
 static int evac_stage_comp(struct ftl *ftl, u32 lba, const u8 *blob,
 			   u32 clen, u8 codec)
 {
-	struct ftl_cpage *ecp = &ftl->evac_cp;
+	struct ftl_cpage *ecp = &ftl->evac_cp[ftl->evac_cur_pg];
 	const struct ftl_geo *g = &ftl->geo;
 	u32 idx;
 	int ret;
@@ -3379,15 +3489,24 @@ static int evac_stage_comp(struct ftl *ftl, u32 lba, const u8 *blob,
 		ecp->data_off = FTL_CDATA_HDR_SIZE;
 	if (ecp->nslots >= ftl->cmax_slots ||
 	    ecp->data_off + clen > g->page_size) {
-		ret = evac_write_cpage(ftl);
-		if (ret)
-			return ret;
+		if (ftl->evac_cur_pg + 1 < FTL_EVAC_BATCH) {
+			ftl->evac_cur_pg++;
+			ecp = &ftl->evac_cp[ftl->evac_cur_pg];
+			ecp->nslots = 0;
+			ecp->data_off = FTL_CDATA_HDR_SIZE;
+		} else {
+			ret = evac_write_cpages(ftl);
+			if (ret)
+				return ret;
+			ecp = &ftl->evac_cp[0];
+		}
 	}
 	idx = ecp->nslots++;
 	ecp->lba[idx] = lba;
 	ecp->sl_off[idx] = (u16)ecp->data_off;
 	ecp->sl_len[idx] = ftl_pack_clen(clen, codec);
-	memcpy(ftl->evac_cbuf + ecp->data_off, blob, clen);
+	memcpy(ftl->evac_cbuf + (size_t)ftl->evac_cur_pg * g->page_size + ecp->data_off,
+	       blob, clen);
 	ecp->data_off += clen;
 	return 0;
 }
@@ -3454,8 +3573,9 @@ int ftl_evacuate_log_data(struct ftl *ftl)
 	u32 i, cached_page = FTL_PPA_NONE;
 	int ret;
 
-	ftl->evac_cp.nslots = 0;
-	ftl->evac_cp.data_off = FTL_CDATA_HDR_SIZE;
+	ftl->evac_cur_pg = 0;
+	ftl->evac_cp[0].nslots = 0;
+	ftl->evac_cp[0].data_off = FTL_CDATA_HDR_SIZE;
 
 	for (i = 0; i < ftl->md.n; i++) {
 		const struct ftl_delta *e = &ftl->md.ent[i];
@@ -3626,8 +3746,8 @@ int ftl_evacuate_log_data(struct ftl *ftl)
 				return ret;
 		}
 	}
-	if (ftl->evac_cp.nslots) {
-		ret = evac_write_cpage(ftl);
+	if (ftl->evac_cur_pg || ftl->evac_cp[0].nslots) {
+		ret = evac_write_cpages(ftl);
 		if (ret)
 			return ret;
 	}
