@@ -1889,11 +1889,15 @@ int ftl_read_sector(struct ftl *ftl, u32 lba, void *dst)
 		return ftl_cdata_decode_slot(ftl, cpg,
 					     ftl_ppa_slot(ftl, ppa), dst);
 	}
-	ret = read_data_page_cached(ftl, ftl_ppa_page(ftl, ppa));
-	if (ret < 0)
-		return -EIO;
-	memcpy(dst, ftl->pg_b + ftl_ppa_slot(ftl, ppa) * sec, sec);
-	return 0;
+	{
+		const u8 *pg;
+
+		ret = cc_read_page(ftl, ftl_ppa_page(ftl, ppa), &pg);
+		if (ret < 0)
+			return -EIO;
+		memcpy(dst, pg + ftl_ppa_slot(ftl, ppa) * sec, sec);
+		return 0;
+	}
 }
 
 /*
@@ -2308,14 +2312,18 @@ int ftl_read_sectors_sink(struct ftl *ftl, u32 lba, u32 n,
 			}
 			run = j;
 		}
-		ret = read_data_page_cached(ftl, ftl_ppa_page(ftl, ppa));
-		if (ret < 0)
-			return -EIO;
-		ret = sink->copy_out(sink->ctx,
-				     ftl->pg_b + ftl_ppa_slot(ftl, ppa) * sec,
-				     run * sec, false);
-		if (ret)
-			return ret;
+		{
+			const u8 *pg;
+
+			ret = cc_read_page(ftl, ftl_ppa_page(ftl, ppa), &pg);
+			if (ret < 0)
+				return -EIO;
+			ret = sink->copy_out(sink->ctx,
+					     pg + ftl_ppa_slot(ftl, ppa) * sec,
+					     run * sec, false);
+			if (ret)
+				return ret;
+		}
 		ftl->stats.user_reads += run;
 		lba += run;
 		n -= run;
